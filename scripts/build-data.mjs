@@ -601,7 +601,8 @@ log('Kerbs');
   // bridges.json: one entry per bridge (the rails refer to them by index): kind, half width, lanes, one way,
   // e = the two ends [x, y, x, y] (the viewer takes the deck heights there from its terrain) and ps = the pieces
   // inside the model, points [x, y, t x 1000] (dm from the origin; t = fraction along the deck), x = the streets
-  // and tracks that pass under it, [x, y, t x 1000]
+  // and tracks that pass under it, [x, y, t x 1000]; j = joints with other decks: [at the start, at the end
+  // (-1 = on the ground), then joints of decks ending on its side]
   const out = bridges.map((b) => {
     const ps = [];
     let cur = [];
@@ -620,7 +621,7 @@ log('Kerbs');
       const t = u[3] + (v[3] - u[3]) * tb;
       if (t > 0.08 && t < 0.92) x.push([dm(u[0] + w[0] * tb - frame.E0), dm(u[1] + w[1] * tb - frame.N0), Math.round(t * 1000)]);
     }
-    return { k: b.k, h: +b.half.toFixed(2), l: b.lanes, o: b.oneway ? 1 : 0, e: [dm(A[0] - frame.E0), dm(A[1] - frame.N0), dm(B[0] - frame.E0), dm(B[1] - frame.N0)], x: x.flat(), ps };
+    return { k: b.k, h: +b.half.toFixed(2), l: b.lanes, o: b.oneway ? 1 : 0, e: [dm(A[0] - frame.E0), dm(A[1] - frame.N0), dm(B[0] - frame.E0), dm(B[1] - frame.N0)], j: [b.ja, b.jb, ...(b.joints || [])], x: x.flat(), ps };
   });
   fs.writeFileSync(path.join(OUT, 'bridges.json'), JSON.stringify(out));
   log(`  bridges.json: ${out.filter((b) => b.ps.length).length} decks in the model`);

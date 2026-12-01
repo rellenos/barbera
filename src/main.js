@@ -1180,23 +1180,56 @@ const bridgesReady = new Promise((r) => { bridgesReadyResolve = r; });
 // straight: a railway does not hump (there the road below is in a cutting the 20 m relief cannot show).
 const RAMP = 0.33; // fraction of the deck taken by each ramp
 const plateau = (t) => { const s = (x) => { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); }; return s(t / RAMP) * s((1 - t) / RAMP); };
+// Decks joined to one another (a viaduct and the ramps that leave it) form a complex with one top height: the
+// highest the streets and tracks under any of them need, or else the mean of their ground ends. Each deck runs
+// from the ground at a free end, by a ramp, to that top at a joint.
+function bridgeTops() {
+  const parent = new Map(), find = (a) => (parent.get(a) === a ? a : (parent.set(a, find(parent.get(a))), parent.get(a)));
+  const join = (a, b) => { parent.set(find(a), find(b)); };
+  bridgeData.forEach((b, i) => {
+    parent.set('d' + i, 'd' + i);
+    for (const j of b.j || []) if (j >= 0) { if (!parent.has('j' + j)) parent.set('j' + j, 'j' + j); join('d' + i, 'j' + j); }
+  });
+  const top = new Map(), grounds = new Map();
+  bridgeData.forEach((b, i) => {
+    const root = find('d' + i), e = b.e, clear = b.k === 'foot' ? 4.5 + 0.6 : b.k === 'rail' ? -99 : 5.0 + 1.2;
+    const zA = heightAt(e[0] / 10, -e[1] / 10), zB = heightAt(e[2] / 10, -e[3] / 10);
+    b.zA0 = zA; b.zB0 = zB; b.root = root;
+    const g = grounds.get(root) || [];
+    if (!b.j || b.j[0] < 0) g.push(zA);
+    if (!b.j || b.j[1] < 0) g.push(zB);
+    grounds.set(root, g);
+    for (let k = 0; k < (b.x || []).length; k += 3) top.set(root, Math.max(top.get(root) ?? -Infinity, heightAt(b.x[k] / 10, -b.x[k + 1] / 10) + clear));
+  });
+  bridgeData.forEach((b) => {
+    const g = grounds.get(b.root), mean = g.length ? g.reduce((a, c) => a + c, 0) / g.length : (b.zA0 + b.zB0) / 2;
+    b.top = Math.max(top.get(b.root) ?? -Infinity, mean);
+  });
+}
 function deckZ(i, t) {
-  const b = bridgeData[i], e = b.e;
+  const b = bridgeData[i];
   if (b.zA === undefined) {
-    b.zA = heightAt(e[0] / 10, -e[1] / 10);
-    b.zB = heightAt(e[2] / 10, -e[3] / 10);
+    if (b.top === undefined) bridgeTops();
+    const freeA = !b.j || b.j[0] < 0, freeB = !b.j || b.j[1] < 0;
+    b.zA = freeA ? b.zA0 : b.top;
+    b.zB = freeB ? b.zB0 : b.top;
+    b.freeA = freeA; b.freeB = freeB;
     b.crest = 0;
     if (b.k !== 'rail') {
-      const clear = b.k === 'foot' ? 4.5 + 0.6 : 5.0 + 1.2;
+      // the crest over the straight line (only ramps at the free ends), to reach the top over what passes under
       for (let k = 0; k < (b.x || []).length; k += 3) {
         const tc = b.x[k + 2] / 1000, lin = b.zA + (b.zB - b.zA) * tc;
-        const need = heightAt(b.x[k] / 10, -b.x[k + 1] / 10) + clear - lin;
-        b.crest = Math.max(b.crest, need / Math.max(0.35, plateau(tc)));
+        b.crest = Math.max(b.crest, (b.top - lin) / Math.max(0.35, rampShape(b, tc)));
       }
+      if (!(freeA && freeB)) b.crest = Math.max(b.crest, 0);
       b.crest = Math.min(b.crest, 8);
     }
   }
-  return b.zA + (b.zB - b.zA) * t + b.crest * plateau(t);
+  return b.zA + (b.zB - b.zA) * t + b.crest * rampShape(b, t);
+}
+function rampShape(b, t) {
+  const s = (x) => { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); };
+  return (b.j && b.j[0] >= 0 ? 1 : s(t / RAMP)) * (b.j && b.j[1] >= 0 ? 1 : s((1 - t) / RAMP));
 }
 async function loadBridges() {
   bridgeData = (await fetch(DATA + 'bridges.json').then((r) => (r.ok ? r.json() : [])).catch(() => [])) || [];
@@ -1217,10 +1250,11 @@ async function loadBridges() {
   };
   bridgeData.forEach((b, bi) => {
     const H = b.h, foot = b.k === 'foot', T = foot ? 0.6 : 1.2, PH = foot ? 1.1 : 0.9, PW = foot ? 0.12 : 0.3;
+    const sink = (b.j || []).some((j) => j >= 0) ? Math.max(0, 0.06 - H * 0.005) : 0; // overlapping ramps: the narrower one a little lower
     const e = b.e, full = Math.hypot(e[2] - e[0], e[3] - e[1]) / 10;
     for (const p of b.ps) {
       const n = p.length / 3;
-      const { P, Nn } = trackFrame(p, n, (i) => deckZ(bi, p[i * 3 + 2] / 1000));
+      const { P, Nn } = trackFrame(p, n, (i) => deckZ(bi, p[i * 3 + 2] / 1000) - sink);
       const at = (i, o, h) => [P[i][0] + Nn[i][0] * o, P[i][1] + h, P[i][2] + Nn[i][1] * o];
       // length of the whole deck along its axis (for the spacing of the columns): from the fractions
       let pl = 0;

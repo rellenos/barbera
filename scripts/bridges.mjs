@@ -88,8 +88,10 @@ export function buildBridges(ways, demAt, log) {
     const L = Math.hypot(q[0] - p0[0], q[1] - p0[1]) || 1;
     return !bridgeAt(out, ['road', 'rail'], m, (q[0] - p0[0]) / L, (q[1] - p0[1]) / L, 2.5);
   });
-  // parallel decks side by side: each at most half the distance between their axes (with a 10 cm joint)
+  // parallel decks side by side: each at most half the distance between their axes (with a 10 cm joint), but
+  // never under three quarters of its width (where two ramps leave a deck they overlap a little instead)
   for (const b of kept) {
+    const full = b.half;
     for (const f of [0.25, 0.5, 0.75]) {
       const i = Math.round((b.pts.length - 1) * f), p = b.pts[i], q = b.pts[Math.min(b.pts.length - 1, i + 1)], p0 = b.pts[Math.max(0, i - 1)];
       const L = Math.hypot(q[0] - p0[0], q[1] - p0[1]) || 1;
@@ -98,8 +100,34 @@ export function buildBridges(ways, demAt, log) {
         if ((o.k === 'foot') !== (b.k === 'foot')) continue;
         if (!bridgeAt([o], [o.k], p, (q[0] - p0[0]) / L, (q[1] - p0[1]) / L, b.half)) continue; // parallel and close
         const d = distTo(o, p);
-        if (d > 0.5 && d < b.half + o.half) b.half = Math.max(1.6, Math.min(b.half, (d * b.half) / (b.half + o.half) - 0.05));
+        if (d > 0.5 && d < b.half + o.half) b.half = Math.max(full * 0.75, Math.min(b.half, (d * b.half) / (b.half + o.half) - 0.05));
       }
+    }
+  }
+  // joints: deck ends that meet another deck (an end within 3 m of another end, or on another deck). A free end
+  // stands on the ground; at a joint the bridge goes on (ramps leaving a viaduct), so it is not brought down
+  // there. Joints are numbered; ja / jb = the joint at each end, or -1 for a free end.
+  const jid = [];
+  let nj = 0;
+  kept.forEach((b, i) => { b.ja = -1; b.jb = -1; });
+  const ends = kept.flatMap((b, i) => [[i, 'ja', b.pts[0]], [i, 'jb', b.pts.at(-1)]]);
+  for (const [i, f, p] of ends) {
+    if (kept[i][f] >= 0) continue;
+    for (const [k, g, q] of ends) {
+      if (k === i || Math.hypot(p[0] - q[0], p[1] - q[1]) > 3) continue;
+      const id = kept[k][g] >= 0 ? kept[k][g] : nj++;
+      kept[k][g] = id;
+      kept[i][f] = id;
+    }
+    if (kept[i][f] >= 0) continue;
+    // an end on the side of another deck
+    for (const o of kept) {
+      if (o === kept[i] || distTo(o, p) > o.half + 1) continue;
+      o.joints = o.joints || [];
+      const id = nj++;
+      o.joints.push(id);
+      kept[i][f] = id;
+      break;
     }
   }
   const c = { road: 0, rail: 0, foot: 0 };
