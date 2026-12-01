@@ -3,6 +3,9 @@
 import './style.css';
 import * as THREE from 'three';
 import { MapControls } from 'three/examples/jsm/controls/MapControls.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { N8AOPass } from 'n8ao';
 
 const $ = (id) => document.getElementById(id);
 const DATA = import.meta.env.BASE_URL + 'data/';
@@ -76,7 +79,7 @@ async function load() {
 
 // ---------- scene ----------
 function setupScene() {
-  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); // the sky is a CSS gradient behind the canvas
+  renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(maxRatio);
   renderer.setSize(innerWidth, innerHeight);
   renderer.shadowMap.enabled = true;
@@ -85,12 +88,20 @@ function setupScene() {
   renderer.shadowMap.autoUpdate = false;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
+  renderer.toneMappingExposure = 1.0;
   $('scene').appendChild(renderer.domElement);
 
   scene = new THREE.Scene();
-  const sky = new THREE.Color('#d6e1ea');
-  scene.fog = new THREE.Fog(sky, 3500, 9000);
+  // sky: a soft vertical gradient behind everything
+  const skyCanvas = document.createElement('canvas');
+  skyCanvas.width = 2; skyCanvas.height = 256;
+  const sctx = skyCanvas.getContext('2d'), grad = sctx.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, '#cfdcea'); grad.addColorStop(0.55, '#e4e9ee'); grad.addColorStop(1, '#d9d3c8');
+  sctx.fillStyle = grad; sctx.fillRect(0, 0, 2, 256);
+  const skyTex = new THREE.CanvasTexture(skyCanvas);
+  skyTex.colorSpace = THREE.SRGBColorSpace;
+  scene.background = skyTex;
+  scene.fog = new THREE.Fog(new THREE.Color('#e2e5e8'), 3500, 9000);
 
   camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 5, 20000);
   controls = new MapControls(camera, renderer.domElement);
@@ -109,9 +120,10 @@ function setupScene() {
   controls.zoomToCursor = true;
   controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
 
-  scene.add(new THREE.HemisphereLight('#e6eef7', '#a89a80', 1.15));
-  // low morning sun from the south-east; the shadow area follows the view (see fitShadow)
-  sun = new THREE.DirectionalLight('#ffeed6', 3.3);
+  // golden morning light: a low warm sun from the south-east and a cool sky, so shadows turn bluish
+  scene.add(new THREE.HemisphereLight('#c9dcf2', '#7b6b58', 1.05));
+  // the shadow area follows the view (see fitShadow)
+  sun = new THREE.DirectionalLight('#ffd6a0', 3.7);
   sun.castShadow = true;
   const s = sun.shadow;
   s.mapSize.set(4096, 4096);
@@ -120,10 +132,26 @@ function setupScene() {
   s.bias = -0.0004; s.normalBias = 1.5;
   scene.add(sun, sun.target);
 
+  // ambient occlusion (N8AO): darkens corners, the foot of facades, kerbs and the ground under trees.
+  // It renders the scene itself; OutputPass does the tone mapping and colour space at the end.
+  const touch = matchMedia('(pointer: coarse)').matches;
+  composer = new EffectComposer(renderer);
+  aoPass = new N8AOPass(scene, camera, innerWidth, innerHeight);
+  Object.assign(aoPass.configuration, {
+    aoRadius: 4.5, distanceFalloff: 1.2, intensity: 2.6, color: new THREE.Color('#14202e'),
+    gammaCorrection: false, halfRes: touch, screenSpaceRadius: false,
+  });
+  aoPass.setQualityMode(touch ? 'Performance' : 'Medium');
+  composer.addPass(aoPass);
+  composer.addPass(new OutputPass());
+  composer.setPixelRatio(renderer.getPixelRatio());
+  composer.setSize(innerWidth, innerHeight);
+
   addEventListener('resize', () => {
     camera.aspect = innerWidth / innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(innerWidth, innerHeight);
+    composer.setSize(innerWidth, innerHeight);
     invalidate();
   });
 }
@@ -660,7 +688,7 @@ const TILE_SEG = 16; // mesh segments per tile side
 const TILE_LOD = 2.4; // a tile splits when the camera is closer than this many times its size
 const MAX_TILE_LOADS = 8;
 const ORTHO_WMS = 'https://geoserveis.icgc.cat/servei/catalunya/orto-territorial/wms';
-let tileLayer, terrainMesh;
+let tileLayer, terrainMesh, composer, aoPass;
 function setupTiles() {
   const T = meta.tiles;
   if (!T) return;
@@ -856,6 +884,53 @@ function setupTiles() {
   for (const t of T.list) { const [z, rest] = t.split('/'); if (+z <= 2) { const [x, y] = rest.split('_').map(Number); request('mapa', +z, x, y, -1); } }
   pump();
   tileLayer = layer;
+}
+
+// ---------- kerbs (scripts/kerbs.mjs) ----------
+// A granite kerb stone along every edge between the carriageway and the pavement: a 15 cm face towards the road,
+// a flat top and a bevel down to the pavement. The lines follow the same smoothed edge as the ground tiles.
+// Runs come with the road on their left. Hidden from far away and in the photo view.
+const KERB_MAX_DIST = 1600;
+let kerbMesh;
+async function loadKerbs() {
+  const buf = await fetch(DATA + 'kerbs.bin').then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+  if (!buf) return;
+  const u32 = new Uint32Array(buf);
+  const count = u32[0];
+  let off = 4;
+  const pos = [], nrm = [];
+  const H = 0.14, TOP = 0.16, BEVEL = 0.32, FOOT = -0.04;
+  const quad = (A, B, C, D, n) => { pos.push(...A, ...B, ...C, ...A, ...C, ...D); for (let k = 0; k < 6; k++) nrm.push(...n); };
+  for (let r = 0; r < count; r++) {
+    const n = new Uint32Array(buf, off, 1)[0];
+    off += 4;
+    const pts = new Int16Array(buf, off, n * 2);
+    off += n * 4 + ((n * 4) % 4 ? 4 - ((n * 4) % 4) : 0);
+    for (let i = 1; i < n; i++) {
+      const ae = pts[i * 2 - 2] / 10, an = pts[i * 2 - 1] / 10, be = pts[i * 2] / 10, bn = pts[i * 2 + 1] / 10;
+      const de = be - ae, dn = bn - an, len = Math.hypot(de, dn);
+      if (len < 0.02) continue;
+      // road on the left: left normal (-dn, de); the pavement is on the right
+      const re = dn / len, rn = -de / len;
+      const ha = heightAt(ae, -an), hb = heightAt(be, -bn);
+      const P = (e, nn, h) => [e, h, -nn];
+      const a0 = P(ae, an, ha + FOOT), b0 = P(be, bn, hb + FOOT), a1 = P(ae, an, ha + H), b1 = P(be, bn, hb + H);
+      const a2 = P(ae + re * TOP, an + rn * TOP, ha + H), b2 = P(be + re * TOP, bn + rn * TOP, hb + H);
+      const a3 = P(ae + re * BEVEL, an + rn * BEVEL, ha + 0.01), b3 = P(be + re * BEVEL, bn + rn * BEVEL, hb + 0.01);
+      quad(a0, b0, b1, a1, [-re, 0, rn]); // face to the road
+      quad(a1, b1, b2, a2, [0, 1, 0]); // top
+      const bev = new THREE.Vector3(re * H, BEVEL - TOP, -rn * H).normalize();
+      quad(a2, b2, b3, a3, [bev.x, bev.y, bev.z]); // bevel to the pavement
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  kerbMesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: '#d6d0c4', side: THREE.DoubleSide }));
+  kerbMesh.castShadow = true;
+  kerbMesh.receiveShadow = true;
+  scene.add(kerbMesh);
+  invalidate(true);
 }
 
 // ---------- trees (LiDAR canopy + infrared orthophoto, see scripts/lidar.mjs) ----------
@@ -1100,7 +1175,7 @@ function frameCamera() {
   camera.position.copy(orbitPosition(home.target, home.dist, home.polar, home.azim));
   controls.update();
   sun.target.position.set(0, heightAt(0, 0), 0);
-  sun.position.copy(sun.target.position).add(new THREE.Vector3(1800, 1500, 1400));
+  sun.position.copy(sun.target.position).addScaledVector(SUN_DIR, 2500);
 }
 let home;
 const orbitPosition = (target, dist, polar, azim) => new THREE.Vector3(
@@ -1202,11 +1277,12 @@ function adaptResolution(t) {
   const r = renderer.getPixelRatio();
   if (frameAvg > 30 && r > 1) renderer.setPixelRatio(Math.max(1, r - .25));
   else if (frameAvg < 18 && r < maxRatio) renderer.setPixelRatio(Math.min(maxRatio, r + .25));
+  if (renderer.getPixelRatio() !== r) { composer.setPixelRatio(renderer.getPixelRatio()); composer.setSize(innerWidth, innerHeight); }
 }
 const TRUNKS_MAX_DIST = 1800;
 // The shadow map covers what the camera sees: the whole town from far away, a few hundred metres up close
 // (sharper shadows in the streets). It is redrawn only when the view has moved or zoomed enough.
-const SUN_DIR = new THREE.Vector3(1800, 1500, 1400).normalize();
+const SUN_DIR = new THREE.Vector3(1900, 1150, 1500).normalize(); // about 28 degrees above the horizon
 let shadowKey = '';
 function fitShadow(dist) {
   const size = Math.min(3700, Math.max(220, dist * 1.4));
@@ -1244,10 +1320,11 @@ function loop(t) {
   const tilt = o.polar > .3 ? '2D' : '3D';
   if (tiltEl.textContent !== tilt) tiltEl.textContent = tilt;
   if (treeGroup) treeGroup.children[1].visible = o.dist < TRUNKS_MAX_DIST; // trunks are invisible from far away
+  if (kerbMesh) kerbMesh.visible = o.dist < KERB_MAX_DIST && state.ground === 'mapa';
   fitShadow(o.dist);
   if (lastT) adaptResolution(t); else lastT = t;
   if (tileLayer) tileLayer.update();
-  renderer.render(scene, camera);
+  composer.render();
 }
 
 // ---------- start ----------
@@ -1269,6 +1346,7 @@ function loop(t) {
     await new Promise((r) => setTimeout(r));
     buildTrees();
     setupTiles();
+    loadKerbs().catch((e) => console.warn('kerbs', e));
     setupUI();
     setupPicking();
     setupNav();
@@ -1276,7 +1354,7 @@ function loop(t) {
     setGround(state.ground);
     setYear(state.year);
     frameCamera();
-    if (import.meta.env.DEV) window.__app = { renderer, scene, camera, controls, meta: () => meta, tiles: () => tileLayer, setGround };
+    if (import.meta.env.DEV) window.__app = { renderer, scene, camera, controls, meta: () => meta, tiles: () => tileLayer, setGround, composer };
     progress('Fet', 1);
     requestAnimationFrame(loop);
     setTimeout(() => $('loader').classList.add('done'), 150);

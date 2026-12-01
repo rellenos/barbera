@@ -14,6 +14,8 @@ import { loadLidar, fitPart, cellsInPolygon, detectTrees } from './lidar.mjs';
 import { fetchMtmLayer, MTM_LAYERS } from './mtm.mjs';
 import { buildGround, pairCrossings, isClosed } from './ground.mjs';
 import { renderTiles } from './tiles.mjs';
+import { extractKerbs } from './kerbs.mjs';
+import { synthMarkings } from './markings.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..');
 const RAW = path.join(ROOT, 'data/raw');
@@ -497,7 +499,25 @@ log(`  ${paint.length} road markings, ${crossings.length} crossings`);
 log('Ground tiles');
 fs.rmSync(path.join(OUT, 'ground.bin'), { force: true });
 fs.rmSync(path.join(OUT, 'ground.json'), { force: true });
-const tiles = renderTiles(frame, surfGrid, surface, { crossings, paint }, path.join(ROOT, 'public/tiles'), log);
+const osmRoads = osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$/.test(e.tags.highway))
+  .map((e) => ({ tags: e.tags, line: e.geometry.map((p) => toUtm(p.lon, p.lat)) }));
+const synth = synthMarkings(surfGrid, surface, mtmLines(roadLines, /^E_EIX_(VIA_URBANA_PAVIMENTADA|CARRETERA)$/), osmRoads, log)
+  .filter(([a, b]) => inMuni(...a) && inMuni(...b));
+const tiles = renderTiles(frame, surfGrid, surface, { crossings, paint: paint.concat(synth) }, path.join(ROOT, 'public/tiles'), log);
+log('Kerbs');
+{
+  // kerbs.bin: Uint32 count, then per run Uint32 points and Int16 x, y (dm from the scene origin)
+  const runs = extractKerbs(surfGrid, surface, log).filter((r) => r.every(([x, y]) => inMuni(x, y)));
+  const parts = [Buffer.from(new Uint32Array([runs.length]).buffer)];
+  for (const r of runs) {
+    parts.push(Buffer.from(new Uint32Array([r.length]).buffer));
+    const a = new Int16Array(r.length * 2);
+    r.forEach(([x, y], i) => { a[i * 2] = dm(x - frame.E0); a[i * 2 + 1] = dm(y - frame.N0); });
+    parts.push(Buffer.from(a.buffer));
+    if (a.byteLength % 4) parts.push(Buffer.alloc(4 - (a.byteLength % 4)));
+  }
+  fs.writeFileSync(path.join(OUT, 'kerbs.bin'), Buffer.concat(parts));
+}
 // edge of the model: the boundary every 4 m, with the ground class just inside (for the top of the plinth)
 const edge = boundaryUtm.flatMap((poly) => poly.map((flat) => {
   const pts = [], cl = [];

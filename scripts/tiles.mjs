@@ -1,7 +1,7 @@
 // Ground image tiles: a pyramid of 512 px indexed PNGs rendered from the surface raster (scripts/ground.mjs),
 // with zebra crossings and road markings painted in at the finest levels, and anti-aliased edges
 // (each tile has its own palette of up to 255 colours: the class colours plus the blends along the edges).
-//   level z covers ROOT / 2^z metres per tile; z = MAX_Z is 128 m = 0.25 m per pixel
+//   level z covers ROOT / 2^z metres per tile; z = 6 is 128 m = 0.25 m per pixel, z = 7 is 64 m = 0.125 m per pixel
 //   tile (x, y) at level z: east from frame.minE + x * S, south from frame.maxN - y * S
 //   files: public/tiles/<z>/<x>_<y>.png; tiles that are entirely outside the municipality are not written
 import fs from 'node:fs';
@@ -11,7 +11,7 @@ import { SURFACE, PALETTE } from './ground.mjs';
 
 export const TILE_PX = 512;
 export const ROOT = 8192;
-export const MAX_Z = 6;
+export const MAX_Z = 7; // 0.125 m/px, only where there are streets (see URBAN_MIN)
 // alpha of a pixel = 128 + 4 x surface code of the strongest class there (0 = outside): the viewer reads it with
 // texelFetch to choose the material, while the colour channels keep the smooth, anti-aliased edges
 const SURFACE_ALPHA = (code) => (code ? 128 + 4 * code : 0);
@@ -171,6 +171,12 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
         rgb[o] = r; rgb[o + 1] = g; rgb[o + 2] = b;
       }
       if (!any) continue;
+      if (z === MAX_Z) {
+        // the finest level only where there are streets: elsewhere z = 6 is detailed enough
+        let urban = 0;
+        for (let i = 0; i < N * N; i++) if (cls[i] === SURFACE.road || cls[i] === SURFACE.pavement || cls[i] === SURFACE.plaza) urban++;
+        if (urban < N * N * 0.04) continue;
+      }
       // per-tile palette (index 0 transparent)
       let shift = 0, palette, ok = false;
       while (!ok) {
