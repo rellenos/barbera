@@ -60,7 +60,7 @@ function fillPoly(buf, W, H, ring, toPx, set) {
 /**
  * @param grid { w, h, minE, maxN, res } of the surface raster
  * @param surface Uint8Array surface codes
- * @param vec { crossings: [[a, b, c, d] UTM], paint: [[[x, y], ...]] UTM }
+ * @param vec { crossings: [[a, b, c, d] UTM], paint: [[[x, y], ...]] UTM, sleepers: [[a, b, c, d] UTM] }
  * @param road Uint8Array smoothed carriageway field (ground.mjs smoothRoad): its 0.5 contour is the asphalt edge
  */
 export function renderTiles(frame, grid, surface, vec, outDir, log, road) {
@@ -77,7 +77,7 @@ export function renderTiles(frame, grid, surface, vec, outDir, log, road) {
   const atS = (c, r) => { const v = at(c, r); const isR = rf(c, r) >= 128; return isR ? SURFACE.road : (v === SURFACE.road ? SURFACE.pavement : v); };
   const W = frame.maxE - frame.minE, H = frame.maxN - frame.minN;
   const N = TILE_PX, N2 = N * 2;
-  const rgb = new Float32Array(N * N * 3), cov = new Uint8Array(N2 * N2), out = new Uint8Array(N * N), cls = new Uint8Array(N * N);
+  const rgb = new Float32Array(N * N * 3), cov = new Uint8Array(N2 * N2), covS = new Uint8Array(N2 * N2), out = new Uint8Array(N * N), cls = new Uint8Array(N * N);
   const votes = new Float32Array(32);
   const SIGMA = 0.7; // cells (0.35 m) of smoothing for the class edges at the fine levels
   const G = 1 / (2 * SIGMA * SIGMA);
@@ -100,6 +100,7 @@ export function renderTiles(frame, grid, surface, vec, outDir, log, road) {
   const paintSegs = [];
   for (const line of vec.paint) for (let i = 1; i < line.length; i++) paintSegs.push([line[i - 1], line[i]]);
   const paintBoxes = paintSegs.map(bbox);
+  const sleepers = vec.sleepers || [], sleeperBoxes = sleepers.map(bbox);
 
   const manifest = [];
   let bytes = 0;
@@ -119,6 +120,8 @@ export function renderTiles(frame, grid, surface, vec, outDir, log, road) {
         const toPx2 = ([E, Nn]) => [(E - e0) / (p / 2), (n0 - Nn) / (p / 2)];
         const set = (i) => { cov[i] = 1; paintHere = true; };
         cov.fill(0);
+        covS.fill(0);
+        sleepers.forEach((q, i) => { if (hit(sleeperBoxes[i])) fillPoly(covS, N2, N2, q, toPx2, (j) => { covS[j] = 1; paintHere = true; }); });
         stripes.forEach((q, i) => { if (hit(stripeBoxes[i])) fillPoly(cov, N2, N2, q, toPx2, set); });
         const half = 0.08;
         paintSegs.forEach(([a, b], i) => {
@@ -184,6 +187,10 @@ export function renderTiles(frame, grid, surface, vec, outDir, log, road) {
         if (rq > 0) mix(COL[SURFACE.road], rq); // the carriageway over the rest, anti-aliased
         if (rq >= 0.5) A = SURFACE.road;
         cls[py * N + px] = A;
+        if (paintHere && A === SURFACE.rail) {
+          const i2 = py * 2 * N2 + px * 2, c4 = covS[i2] + covS[i2 + 1] + covS[i2 + N2] + covS[i2 + N2 + 1];
+          if (c4) mix(COL[SURFACE.sleeper], c4 / 4);
+        }
         if (paintHere && A === SURFACE.road) {
           const i2 = py * 2 * N2 + px * 2, c4 = cov[i2] + cov[i2 + 1] + cov[i2 + N2] + cov[i2 + N2 + 1];
           if (c4) mix(COL[SURFACE.paint], c4 / 4);
@@ -194,7 +201,7 @@ export function renderTiles(frame, grid, surface, vec, outDir, log, road) {
       if (z === MAX_Z) {
         // the finest level only where there are streets: elsewhere z = 6 is detailed enough
         let urban = 0;
-        for (let i = 0; i < N * N; i++) if (cls[i] === SURFACE.road || cls[i] === SURFACE.pavement || cls[i] === SURFACE.plaza) urban++;
+        for (let i = 0; i < N * N; i++) if (cls[i] === SURFACE.road || cls[i] === SURFACE.pavement || cls[i] === SURFACE.plaza || cls[i] === SURFACE.rail) urban++;
         if (urban < N * N * 0.04) continue;
       }
       // per-tile palette (index 0 transparent)

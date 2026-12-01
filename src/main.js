@@ -712,8 +712,16 @@ vec3 groundDetail(int id, vec2 P, float fw) {
     float rows = id == 7 ? 0.04 * sin(P.x * 3.3 + 2.0 * gNoise(P * 0.05)) * mid : 0.0;
     return vec3(0.90 + 0.14 * m + 0.06 * (m2 - 0.5) + rows + (gHash(floor(P * 22.0)) - 0.5) * 0.08 * fine);
   }
-  if (id == 16) { // ballast
-    return vec3(0.85 + 0.30 * gHash(floor(P * 12.0)) * mid);
+  if (id == 16) { // ballast: coarse grey stones
+    float st = gHash(floor(P * 14.0));
+    return vec3(0.86 + 0.26 * st * mid + 0.06 * (gFbm(P * 0.5) - 0.5));
+  }
+  if (id == 24) { // concrete sleepers
+    return vec3(0.96 + 0.06 * gFbm(P * 4.0));
+  }
+  if (id == 23) { // sand of playgrounds
+    float m = gFbm(P * 0.6);
+    return vec3(0.94 + 0.08 * m + (gHash(floor(P * 40.0)) - 0.5) * 0.06 * fine);
   }
   if (id == 5 || id == 17) { // water
     float w = gFbm(P * 0.6 + vec2(0.0, 3.0));
@@ -891,9 +899,11 @@ function setupTiles() {
         const cx = Math.max(b.xa, Math.min(b.xb, cam.x)), cz = Math.max(b.za, Math.min(b.zb, cam.z));
         const d = Math.hypot(cam.x - cx, cam.z - cz, cam.y - heightAt(cx, cz));
         if (z < T.maxZ && d < b.S * factor) {
-          const kids = [];
-          for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) if (exists.has(key(z + 1, 2 * x + dx, 2 * y + dy))) kids.push([z + 1, 2 * x + dx, 2 * y + dy]);
-          if (kids.length) { for (const k of kids) visit(...k); return; }
+          let any = false;
+          for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) any ||= exists.has(key(z + 1, 2 * x + dx, 2 * y + dy));
+          // all four quarters, also those without an image of their own (the finest level is only made in town,
+          // and a level can stop anywhere): they show a window of the nearest ancestor instead of leaving a hole
+          if (any) { for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) visit(z + 1, 2 * x + dx, 2 * y + dy); return; }
         }
         leaves.push({ z, x, y, d });
       };
@@ -905,7 +915,7 @@ function setupTiles() {
         let m = meshes.get(k);
         if (!m) { m = makeMesh(z, x, y); meshes.set(k, m); }
         if (!m.parent) group.add(m);
-        request(mode, z, x, y, d);
+        if (exists.has(k) || mode === 'foto') request(mode, z, x, y, d); // the photo exists everywhere
         const t = textureFor(mode, z, x, y);
         if (!t) { m.visible = false; continue; }
         m.visible = true;
@@ -940,7 +950,8 @@ function setupTiles() {
       }
       if (textures.size > 500) {
         const now = performance.now();
-        for (const [k, e] of textures) if (e.ok && now - e.used > 30000) { e.tex.dispose(); textures.delete(k); }
+        // the coarse levels stay: they are the fallback of every tile still loading
+        for (const [k, e] of textures) if (e.ok && now - e.used > 30000 && +k.split('|')[1].split('/')[0] > 2) { e.tex.dispose(); textures.delete(k); }
       }
       pump();
     },
@@ -995,6 +1006,49 @@ async function loadKerbs() {
   kerbMesh.castShadow = true;
   kerbMesh.receiveShadow = true;
   scene.add(kerbMesh);
+  invalidate(true);
+}
+
+// ---------- rails (scripts/rail.mjs) ----------
+// Two steel rails per track (Iberian gauge) on the ballast and sleepers of the ground tiles. rails.bin has the
+// format of kerbs.bin. Shown with the kerbs: near the camera, in the map view.
+let railMesh;
+async function loadRails() {
+  const buf = await fetch(DATA + 'rails.bin').then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+  if (!buf) return;
+  const count = new Uint32Array(buf, 0, 1)[0];
+  let off = 4;
+  const pos = [], nrm = [];
+  const HW = 0.036, TOP = 0.2, FOOT = -0.02; // half width of the head, height above the ground
+  const quad = (A, B, C, D, n) => { pos.push(...A, ...B, ...C, ...A, ...C, ...D); for (let k = 0; k < 6; k++) nrm.push(...n); };
+  for (let r = 0; r < count; r++) {
+    const n = new Uint32Array(buf, off, 1)[0];
+    off += 4;
+    const pts = new Int16Array(buf, off, n * 2);
+    off += n * 4 + ((n * 4) % 4 ? 4 - ((n * 4) % 4) : 0);
+    for (let i = 1; i < n; i++) {
+      const ae = pts[i * 2 - 2] / 10, an = pts[i * 2 - 1] / 10, be = pts[i * 2] / 10, bn = pts[i * 2 + 1] / 10;
+      const de = be - ae, dn = bn - an, len = Math.hypot(de, dn);
+      if (len < 0.02) continue;
+      const re = (dn / len) * HW, rn = (-de / len) * HW;
+      const ha = heightAt(ae, -an), hb = heightAt(be, -bn);
+      const P = (e, nn, h) => [e, h, -nn];
+      const L0 = P(ae - re, an - rn, ha + FOOT), L1 = P(be - re, bn - rn, hb + FOOT), L2 = P(be - re, bn - rn, hb + TOP), L3 = P(ae - re, an - rn, ha + TOP);
+      const R0 = P(ae + re, an + rn, ha + FOOT), R1 = P(be + re, bn + rn, hb + FOOT), R2 = P(be + re, bn + rn, hb + TOP), R3 = P(ae + re, an + rn, ha + TOP);
+      const nx = dn / len, nz = de / len; // right normal in scene coordinates (x = E, z = -N)
+      quad(R0, R1, R2, R3, [nx, 0, nz]);
+      quad(L1, L0, L3, L2, [-nx, 0, -nz]);
+      quad(L3, R3, R2, L2, [0, 1, 0]);
+    }
+  }
+  if (!pos.length) return;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  railMesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: '#a7a49e', side: THREE.DoubleSide }));
+  railMesh.castShadow = true;
+  railMesh.receiveShadow = true;
+  scene.add(railMesh);
   invalidate(true);
 }
 
@@ -1415,6 +1469,7 @@ function loop(t) {
   if (tiltEl.textContent !== tilt) tiltEl.textContent = tilt;
   if (treeGroup) treeGroup.children[1].visible = o.dist < TRUNKS_MAX_DIST; // trunks are invisible from far away
   if (kerbMesh) kerbMesh.visible = o.dist < KERB_MAX_DIST && state.ground === 'mapa';
+  if (railMesh) railMesh.visible = o.dist < KERB_MAX_DIST && state.ground === 'mapa';
   fitShadow(o.dist);
   if (lastT) adaptResolution(t); else lastT = t;
   if (tileLayer) tileLayer.update();
@@ -1441,6 +1496,7 @@ function loop(t) {
     buildTrees();
     setupTiles();
     loadKerbs().catch((e) => console.warn('kerbs', e));
+    loadRails().catch((e) => console.warn('rails', e));
     setupUI();
     setupPicking();
     setupNav();

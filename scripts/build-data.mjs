@@ -12,10 +12,12 @@ import yauzl from 'yauzl';
 import { toUtm, fromUtm } from './utm.mjs';
 import { loadLidar, fitPart, cellsInPolygon, detectTrees } from './lidar.mjs';
 import { fetchMtmLayer, MTM_LAYERS } from './mtm.mjs';
-import { buildGround, isClosed } from './ground.mjs';
+import { buildGround, isClosed, chainRings, paintPaths } from './ground.mjs';
 import { renderTiles } from './tiles.mjs';
 import { extractKerbs } from './kerbs.mjs';
-import { buildStreets } from './streets.mjs';
+import { buildStreets, findRoundabouts } from './streets.mjs';
+import { buildRail } from './rail.mjs';
+import { extendBoundary } from './boundary.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..');
 const RAW = path.join(ROOT, 'data/raw');
@@ -178,7 +180,7 @@ function smoothRing(flat) {
   }
   return pts.flat();
 }
-const boundaryUtm = polysLL.map((poly) => poly.map((ring) => smoothRing(ring.flatMap(([lon, lat]) => toUtm(lon, lat)))));
+let boundaryUtm = polysLL.map((poly) => poly.map((ring) => smoothRing(ring.flatMap(([lon, lat]) => toUtm(lon, lat)))));
 const bb = bboxOf(boundaryUtm.flat());
 const frameAround = (m, step) => ({
   minE: Math.floor((bb[0] - m) / step) * step,
@@ -364,13 +366,7 @@ const bmask = new Uint8Array(lidar.g.w * lidar.g.h);
 for (const rings of partRings) for (const i of cellsInPolygon(rings, lidar.g)) {
   bmask[i] = 1; bmask[i - 1] = 1; bmask[i + 1] = 1; bmask[i - lidar.g.w] = 1; bmask[i + lidar.g.w] = 1;
 }
-const trees = detectTrees(lidar, bmask, log).filter(([x, y]) => inMuni(x, y));
-log(`  ${trees.length} inside the municipality`);
-const treeBuf = new Float32Array(trees.length * 5);
-trees.forEach(([x, y, z, h, r], i) => {
-  treeBuf.set([x - frame.E0, y - frame.N0, (Number.isFinite(z) ? z : demAt(x, y)) - base, h, r], i * 5);
-});
-fs.writeFileSync(path.join(OUT, 'trees.bin'), Buffer.from(treeBuf.buffer));
+const treesAll = detectTrees(lidar, bmask, log); // cut to the edge of the model below, once it is known
 
 // ---------- 5. OSM context ----------
 log('OSM (Overpass)');
@@ -421,14 +417,15 @@ const classify = (t) => {
   if (t.natural === 'wood' || t.landuse === 'forest') return 'wood';
   if (t.natural === 'scrub' || t.natural === 'grassland' || t.landuse === 'meadow' || t.landuse === 'grass') return 'grass';
   if (/^(farmland|orchard|vineyard|allotments)$/.test(t.landuse)) return 'farm';
-  if (t.leisure === 'park' || t.leisure === 'garden' || t.leisure === 'playground' || t.landuse === 'recreation_ground' || t.leisure === 'golf_course') return 'park';
+  if (t.leisure === 'playground') return 'sand';
+  if (t.leisure === 'park' || t.leisure === 'garden' || t.landuse === 'recreation_ground' || t.leisure === 'golf_course') return 'park';
   if (t.leisure === 'pitch' || t.leisure === 'sports_centre') return 'pitch';
   if (t.landuse === 'cemetery') return 'cemetery';
   if (t.landuse === 'railway') return 'railarea';
   if (t.amenity === 'parking') return 'parking';
   return null;
 };
-const AREA_KINDS = new Set(['water', 'wood', 'grass', 'farm', 'park', 'pitch', 'cemetery', 'railarea', 'parking', 'plaza', 'platform']);
+const AREA_KINDS = new Set(['sand', 'water', 'wood', 'grass', 'farm', 'park', 'pitch', 'cemetery', 'railarea', 'parking', 'plaza', 'platform']);
 const osmOut = [];
 const projLine = (geom) => geom.flatMap((p) => rel(...toUtm(p.lon, p.lat)));
 for (const e of osm.elements) {
@@ -438,7 +435,7 @@ for (const e of osm.elements) {
   if (e.type === 'way' && e.geometry) {
     const line = projLine(e.geometry);
     const t = e.tags;
-    osmOut.push(area ? { k, r: [line] } : { k, l: line, b: t.bridge ? 1 : 0, t: t.tunnel ? 1 : 0, n: t.name || undefined });
+    osmOut.push(area ? { k, r: [line] } : { k, l: line, b: t.bridge ? 1 : 0, t: t.tunnel || t.covered === 'yes' ? 1 : 0, n: t.name || undefined, hw: t.highway, sf: t.surface });
   } else if (e.type === 'relation' && e.members) {
     const rings = e.members.filter((m) => m.geometry && m.role === 'outer').map((m) => projLine(m.geometry));
     if (rings.length) osmOut.push({ k, r: rings, mp: 1 });
@@ -475,6 +472,32 @@ const lowVeg = (x, y) => {
   return lidar.ndvi[i] >= vegNdvi && hgt < 1.5;
 };
 const roadLines = mtm.roads;
+const wayLine = (e) => e.geometry.map((p) => toUtm(p.lon, p.lat));
+const osmRoads = osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$/.test(e.tags.highway))
+  .map((e) => ({ tags: e.tags, line: wayLine(e) }));
+const osmFoot = osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && /^(footway|path|cycleway|pedestrian|track|bridleway|steps)$/.test(e.tags.highway) && e.tags.area !== 'yes')
+  .map((e) => ({ tags: e.tags, line: wayLine(e) }));
+const roundabouts = findRoundabouts(osmRoads);
+const streetAxes = [
+  ...mtmLines(roadLines, /^E_EIX_VIA_URBANA_PAVIMENTADA$/).map((line) => ({ line, kind: 'urban' })),
+  ...mtmLines(roadLines, /^E_EIX_CARRETERA$/).map((line) => ({ line, kind: 'road' })),
+  ...mtmLines(roadLines, /^E_EIX_AUTOPISTA_AUTOVIA$/).map((line) => ({ line, kind: 'motorway' })),
+];
+// the edge of the model: the boundary, pushed out over the buildings and streets it would cut
+{
+  const ext = extendBoundary(boundaryUtm, frame, partRings, streetAxes.filter((a) => a.kind !== 'motorway').map((a) => a.line), roundabouts, log);
+  if (ext) boundaryUtm = ext.map((poly) => poly.map((ring) => smoothRing(ring.flat())));
+}
+{
+  const trees = treesAll.filter(([x, y]) => inMuni(x, y));
+  log(`  ${trees.length} trees inside the model`);
+  const treeBuf = new Float32Array(trees.length * 5);
+  trees.forEach(([x, y, z, h, r], i) => {
+    treeBuf.set([x - frame.E0, y - frame.N0, (Number.isFinite(z) ? z : demAt(x, y)) - base, h, r], i * 5);
+  });
+  fs.writeFileSync(path.join(OUT, 'trees.bin'), Buffer.from(treeBuf.buffer));
+}
+const railTracks = mtmLines(roadLines, /^C_FERROCARRIL_VIA_AMPLA$/);
 const { grid: surfGrid, surface, surfaceAt, nearBlock } = buildGround(frame, {
   municipality: boundaryUtm.map((poly) => poly.map((r) => { const o = []; for (let i = 0; i < r.length; i += 2) o.push([r[i], r[i + 1]]); return o; })),
   blocks: mtmPolys(mtm.builtPolys, /^U_ILLA/),
@@ -488,6 +511,10 @@ const { grid: surfGrid, surface, surfaceAt, nearBlock } = buildGround(frame, {
     ...mtmLines(roadLines, /^E_EIX_AUTOPISTA_AUTOVIA$/).map((line) => ({ line, half: 5 })),
   ],
   pools: mtmLines(mtm.water, /^H_PISCINA_MARGE_INTERIOR$/).filter(isClosed),
+  ponds: chainRings(mtmLines(mtm.water, /^H_BASSA_(OBRA_MARGE_INTERIOR|TERRA)$/)),
+  lawns: chainRings(mtmLines(mtm.vegLines, /^V_(PARTERRE_GESPA|JARDI)$/)),
+  dirt: chainRings(mtmLines(roadLines, /^C_LIMIT_ESPLANADA_TERRA$/)),
+  rail: railTracks,
   osmAreas: osmOut.filter((o) => o.r).map((o) => ({ k: o.k, rings: o.r.map(fromRel) })),
   osmLines: osmOut.filter((o) => o.l).map((o) => ({ k: o.k, t: o.t, line: fromRel(o.l) })),
 }, lowVeg, log);
@@ -496,19 +523,26 @@ const inside = (line) => line.every(([x, y]) => inMuni(x, y));
 log('Ground tiles');
 fs.rmSync(path.join(OUT, 'ground.bin'), { force: true });
 fs.rmSync(path.join(OUT, 'ground.json'), { force: true });
-const osmRoads = osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$/.test(e.tags.highway))
-  .map((e) => ({ tags: e.tags, line: e.geometry.map((p) => toUtm(p.lon, p.lat)) }));
 // streets of standard widths along the road axes, with their markings (replaces the measured carriageway)
 log('Streets');
-const streetAxes = [
-  ...mtmLines(roadLines, /^E_EIX_VIA_URBANA_PAVIMENTADA$/).map((line) => ({ line, kind: 'urban' })),
-  ...mtmLines(roadLines, /^E_EIX_CARRETERA$/).map((line) => ({ line, kind: 'road' })),
-  ...mtmLines(roadLines, /^E_EIX_AUTOPISTA_AUTOVIA$/).map((line) => ({ line, kind: 'motorway' })),
-];
-const streets = buildStreets(surfGrid, surface, nearBlock, streetAxes, osmRoads, log);
+const streets = buildStreets(surfGrid, surface, nearBlock, streetAxes, osmRoads, log, { roundabouts, footWays: osmFoot });
+// paths through parks and fields: OSM foot and cycle ways and tracks, MTM unpaved tracks
+log('Paths');
+{
+  const UNPAVED = /^(dirt|sand|gravel|compacted|ground|unpaved|fine_gravel|earth|grass|mud|pebblestone|woodchips|rock)$/;
+  const HALF = { track: 1.5, path: 0.75, footway: 1.0, cycleway: 1.0, pedestrian: 1.5, bridleway: 1.0 };
+  const paths = osmFoot.filter((f) => HALF[f.tags.highway] && !f.tags.tunnel && !f.tags.bridge).map((f) => ({
+    line: f.line, half: HALF[f.tags.highway],
+    unpaved: f.tags.surface ? UNPAVED.test(f.tags.surface) : /^(track|path|bridleway)$/.test(f.tags.highway),
+  }));
+  for (const line of mtmLines(roadLines, /^E_EIX_(CAMI|VIA_URBANA_NO_PAVIMENTADA)$/)) paths.push({ line, half: 1.5, unpaved: true });
+  paintPaths(surfGrid, surface, paths, log);
+}
+log('Railway');
+const rail = buildRail(railTracks, log);
 const roadField = streets.road;
 const inside2 = ([a, b]) => inMuni(...a) && inMuni(...b);
-const tiles = renderTiles(frame, surfGrid, surface, { crossings: streets.crossings.filter((q) => q.every(([x, y]) => inMuni(x, y))), paint: streets.paint.filter(inside2) },
+const tiles = renderTiles(frame, surfGrid, surface, { crossings: streets.crossings.filter((q) => q.every(([x, y]) => inMuni(x, y))), paint: streets.paint.filter(inside2), sleepers: rail.sleepers },
   path.join(ROOT, 'public/tiles'), log, roadField);
 log('Kerbs');
 {
@@ -523,6 +557,25 @@ log('Kerbs');
     if (a.byteLength % 4) parts.push(Buffer.alloc(4 - (a.byteLength % 4)));
   }
   fs.writeFileSync(path.join(OUT, 'kerbs.bin'), Buffer.concat(parts));
+}
+{
+  // rails.bin: as kerbs.bin, one run per rail (two per track), cut at the edge of the model
+  const runs = [];
+  for (const r of rail.rails) {
+    let cur = [];
+    for (const p of r) { if (inMuni(p[0], p[1])) cur.push(p); else { if (cur.length > 1) runs.push(cur); cur = []; } }
+    if (cur.length > 1) runs.push(cur);
+  }
+  const parts = [Buffer.from(new Uint32Array([runs.length]).buffer)];
+  for (const r of runs) {
+    parts.push(Buffer.from(new Uint32Array([r.length]).buffer));
+    const a = new Int16Array(r.length * 2);
+    r.forEach(([x, y], i) => { a[i * 2] = dm(x - frame.E0); a[i * 2 + 1] = dm(y - frame.N0); });
+    parts.push(Buffer.from(a.buffer));
+    if (a.byteLength % 4) parts.push(Buffer.alloc(4 - (a.byteLength % 4)));
+  }
+  fs.writeFileSync(path.join(OUT, 'rails.bin'), Buffer.concat(parts));
+  log(`  rails.bin: ${runs.length} rails`);
 }
 // edge of the model: the boundary every 4 m, with the ground class just inside (for the top of the plinth)
 const edge = boundaryUtm.flatMap((poly) => poly.map((flat) => {

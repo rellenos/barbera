@@ -22,14 +22,14 @@ export const SURFACE = {
   road: 1, pavement: 2, green: 3, pitch: 4, water: 5, yard: 6,
   farm: 7, wood: 8, grass: 9, park: 10, cemetery: 11, railarea: 12, parking: 13, ground: 14,
   path: 15, rail: 16, river: 17, plaza: 18, platform: 19,
-  paint: 20, kerb: 21, kerbShadow: 22,
+  paint: 20, kerb: 21, kerbShadow: 22, sand: 23, sleeper: 24,
 };
 // base colours of the materials; the viewer adds the texture (asphalt grain, paving joints, grass mottling...)
 export const PALETTE = [
   '#000000', '#4f5257', '#cdc1af', '#7c9a4d', '#4f8f58', '#3f8db3', '#d4cab9',
   '#cbbd92', '#6b8a4a', '#a3b672', '#8cab5a', '#b6c0a2', '#b9ae9c', '#5a5d62', '#d2c5a9',
   '#c8b18c', '#6f6a63', '#5a9bbf', '#d8cebd', '#c4baa9',
-  '#ecebe5', '#e8e3da', '#41444a',
+  '#ecebe5', '#e8e3da', '#41444a', '#dcc9a0', '#8d877e',
 ];
 const AREA_ORDER = ['farm', 'grass', 'wood', 'park', 'cemetery', 'railarea', 'parking', 'plaza', 'platform', 'water'];
 const ROAD_HALF = { hw1: 10, hw2: 6.5, hw3: 4.25, hw4: 2.5, hwp: 3.5 };
@@ -84,6 +84,47 @@ function stamp(g, c, r, half, set) {
     const cc = c + dc, rr = r + dr;
     if (cc >= 0 && rr >= 0 && cc < g.w && rr < g.h) set(rr * g.w + cc);
   }
+}
+// cells whose centre is within half of the polyline (exact distance, round ends); grid { w, h, minE, maxN, res }
+export function bandLine(grid, line, half, set) {
+  const { w, h, minE, maxN, res } = grid;
+  for (let i = 1; i < line.length; i++) {
+    const a = line[i - 1], b = line[i], vx = b[0] - a[0], vy = b[1] - a[1], L2 = vx * vx + vy * vy || 1e-9;
+    const c0 = Math.max(0, Math.floor((Math.min(a[0], b[0]) - half - minE) / res)), c1 = Math.min(w - 1, Math.ceil((Math.max(a[0], b[0]) + half - minE) / res));
+    const r0 = Math.max(0, Math.floor((maxN - Math.max(a[1], b[1]) - half) / res)), r1 = Math.min(h - 1, Math.ceil((maxN - Math.min(a[1], b[1]) + half) / res));
+    for (let r = r0; r <= r1; r++) {
+      const y = maxN - (r + 0.5) * res;
+      for (let c = c0; c <= c1; c++) {
+        const x = minE + (c + 0.5) * res;
+        const t = Math.max(0, Math.min(1, ((x - a[0]) * vx + (y - a[1]) * vy) / L2));
+        if (Math.hypot(x - a[0] - vx * t, y - a[1] - vy * t) <= half) set(r * w + c);
+      }
+    }
+  }
+}
+// The MTM draws many outlines (lawns, ponds) as several open lines: join them end to end into closed rings
+export function chainRings(lines, tol = 0.05) {
+  const key = (p) => Math.round(p[0] / tol) + ',' + Math.round(p[1] / tol);
+  const open = [], rings = [];
+  for (const l of lines) (isClosed(l) ? rings : open).push(l);
+  const ends = new Map();
+  const add = (i) => { for (const p of [open[i][0], open[i].at(-1)]) (ends.get(key(p)) || ends.set(key(p), []).get(key(p))).push(i); };
+  open.forEach((_, i) => add(i));
+  const used = new Uint8Array(open.length);
+  for (let i = 0; i < open.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    let ring = open[i].slice();
+    for (let guard = 0; guard < 500 && !isClosed(ring); guard++) {
+      const k = (ends.get(key(ring.at(-1))) || []).find((j) => !used[j]);
+      if (k === undefined) break;
+      used[k] = 1;
+      const l = open[k];
+      ring = ring.concat((key(l[0]) === key(ring.at(-1)) ? l : l.slice().reverse()).slice(1));
+    }
+    if (isClosed(ring)) rings.push(ring);
+  }
+  return rings;
 }
 export const isClosed = (p) => p.length > 3 && Math.hypot(p[0][0] - p.at(-1)[0], p[0][1] - p.at(-1)[1]) < 0.05;
 
@@ -204,15 +245,25 @@ export function buildGround(frame, src, veg, log) {
   // far from blocks (fields, river banks) pavement reached by the flood is dropped again
   // "in town": near urban blocks or buildings (rural parcels are private too, but they are fields)
   const near = distanceTo(g, (i) => (flags[i] & BLOCK) !== 0 && !(flags[i] & OUT), 255);
+  // town parks (OSM parks and gardens under 8 ha) are town all over: paved where there is no vegetation,
+  // even far from the blocks and on a park parcel; big parks keep their meadows
+  const inPark = new Uint8Array(w * h);
+  for (const a of src.osmAreas) {
+    if (a.k !== 'park') continue;
+    let area = 0;
+    for (const r of a.rings) for (let i = 0, j = r.length - 1; i < r.length; j = i++) area += (r[j][0] - r[i][0]) * (r[j][1] + r[i][1]) / 2;
+    if (Math.abs(area) < 8e4) fillPolygon(g, a.rings, (i) => { if (!(flags[i] & (BLOCK | BUILDING | OUT))) inPark[i] = 1; });
+  }
+  const town = (i) => near[i] <= 60 || inPark[i] === 1;
   for (let i = 0; i < w * h; i++) {
-    if (flags[i] & (PRIVATE | OUT)) continue;
-    if (near[i] > 60) { if (cls[i] === PAVE) cls[i] = 0; continue; } // 60 half-cells = 15 m
+    if ((flags[i] & OUT) || ((flags[i] & PRIVATE) && !inPark[i])) continue;
+    if (!town(i)) { if (cls[i] === PAVE) cls[i] = 0; continue; } // 60 half-cells = 15 m
     if (!cls[i]) cls[i] = PAVE;
   }
   // green: low vegetation and parks (never on buildings or roads)
   for (let r = 0; r < h; r += 1) for (let c = 0; c < w; c++) {
     const i = r * w + c;
-    if (cls[i] === ROAD || (flags[i] & (BUILDING | OUT)) || near[i] > 60) continue; // fields: the map texture
+    if (cls[i] === ROAD || (flags[i] & (BUILDING | OUT)) || !town(i)) continue; // fields: the map texture
     if (veg(g.minE + (c + 0.5) * RES, g.maxN - (r + 0.5) * RES)) cls[i] = GREEN;
   }
   // vegetation from a 1 m NDVI is speckled: keep green only where most of the 5x5 neighbourhood is green,
@@ -237,20 +288,25 @@ export function buildGround(frame, src, veg, log) {
       }
     }
     for (let i = 0; i < w * h; i++) {
-      if (cls[i] === GREEN && fixed[i] < 13) cls[i] = (flags[i] & (PRIVATE | OUT)) || near[i] > 60 ? 0 : PAVE;
+      if (cls[i] === GREEN && fixed[i] < 13) cls[i] = (flags[i] & OUT) || ((flags[i] & PRIVATE) && !inPark[i]) || !town(i) ? 0 : PAVE;
       else if (cls[i] !== GREEN && fixed[i] >= 17 && cls[i] !== ROAD && !(flags[i] & (BUILDING | OUT))) cls[i] = GREEN;
     }
   }
+  // lawns and flower beds of the MTM; OSM grass. Parks as a whole are not green: their squares and paths are paved
+  const free = (i) => cls[i] !== ROAD && !(flags[i] & (BUILDING | OUT)) && town(i);
+  for (const ring of src.lawns || []) fillPolygon(g, [ring], (i) => { if (free(i)) cls[i] = GREEN; });
   for (const a of src.osmAreas) {
-    if (!['pitch', 'water', 'park', 'grass'].includes(a.k)) continue;
-    const k = a.k === 'pitch' ? PITCH : a.k === 'water' ? WATER : GREEN;
+    if (!['pitch', 'water', 'grass', 'sand'].includes(a.k)) continue;
+    const k = a.k === 'pitch' ? PITCH : a.k === 'water' ? WATER : a.k === 'sand' ? SURFACE.sand : GREEN;
     fillPolygon(g, a.rings, (i) => { if (cls[i] !== ROAD && !(flags[i] & (BUILDING | OUT))) cls[i] = k; });
   }
+  for (const ring of src.dirt || []) fillPolygon(g, [ring], (i) => { if (free(i) && cls[i] !== WATER) cls[i] = SURFACE.path; });
   for (const ring of src.pools) fillPolygon(g, [ring], (i) => { if (!(flags[i] & OUT)) cls[i] = WATER; });
+  for (const ring of src.ponds || []) fillPolygon(g, [ring], (i) => { if (!(flags[i] & (OUT | BUILDING))) cls[i] = WATER; });
 
   if (process.env.GROUND_PNG) debugPng(g, process.env.GROUND_PNG.split(',').map(Number));
   const stats = {};
-  for (let i = 0; i < w * h; i++) if (cls[i]) stats[CLASS_NAMES[cls[i] - 1]] = (stats[CLASS_NAMES[cls[i] - 1]] || 0) + 1;
+  for (let i = 0; i < w * h; i++) if (cls[i]) { const n = CLASS_NAMES[cls[i] - 1] || Object.keys(SURFACE).find((k) => SURFACE[k] === cls[i]); stats[n] = (stats[n] || 0) + 1; }
   log('  ground cells (ha):', Object.fromEntries(Object.entries(stats).map(([k, v]) => [k, +(v * RES * RES / 1e4).toFixed(1)])));
 
   // ---------- surface raster ----------
@@ -260,10 +316,10 @@ export function buildGround(frame, src, veg, log) {
   for (const kind of AREA_ORDER) {
     for (const a of src.osmAreas) if (a.k === kind) fillPolygon(g, a.rings, (i) => { rural[i] = SURFACE[kind]; });
   }
-  const lineCode = { path: SURFACE.path, rail: SURFACE.rail, river: SURFACE.river };
+  const lineCode = { path: SURFACE.path, river: SURFACE.river };
   for (const l of src.osmLines) {
     const half = l.k === 'path' ? 0.75 : l.k === 'rail' ? 1.6 : l.k === 'river' ? 3.5 : ROAD_HALF[l.k];
-    if (!half || l.t) continue;
+    if (!half || l.t || l.k === 'rail' || l.k === 'path') continue; // rail and paths: see below and paintPaths
     const code = lineCode[l.k] || SURFACE.road;
     drawLine(g, l.line, (i) => { rural[i] = code; }, Math.max(0, Math.round(half / RES) - 1));
   }
@@ -273,6 +329,9 @@ export function buildGround(frame, src, veg, log) {
     else if (flags[i] & (BUILDING | BLOCK)) surface[i] = SURFACE.yard;
     else surface[i] = rural[i] || SURFACE.ground;
   }
+  // railway: a ballast bed of 3.2 m along each track axis of the MTM (tunnels are not drawn there), in town too
+  const grid = { w, h, minE: g.minE, maxN: g.maxN, res: RES };
+  for (const line of src.rail || []) bandLine(grid, line, 1.6, (i) => { if (!(flags[i] & (BUILDING | OUT))) surface[i] = SURFACE.rail; });
   // class of the cell under a point (0 = none / surface code), for colouring the edge of the plinth
   const index = (x, y) => { const c = Math.floor(colOf(g, x)), r = Math.floor(rowOf(g, y)); return c < 0 || r < 0 || c >= w || r >= h ? -1 : r * w + c; };
   const classAt = (x, y) => { const i = index(x, y); return i < 0 ? 0 : cls[i]; };
@@ -344,4 +403,19 @@ export function smoothRoad(grid, surface, log) {
   for (let i = 0; i < w * h; i++) if (out[i] >= 128) n++;
   log(`  smoothed carriageway: ${(n * grid.res * grid.res / 1e4).toFixed(1)} ha`);
   return out;
+}
+
+// Paths, after the streets (scripts/streets.mjs): bands along OSM footways, paths and tracks and the MTM
+// unpaved tracks. Unpaved ones are drawn as packed earth over grass, fields, bare ground and paving; paved ones
+// only through green (a paved path across a lawn), the rest of the paving is already there.
+const SOFT = new Set([SURFACE.green, SURFACE.park, SURFACE.grass, SURFACE.ground, SURFACE.farm, SURFACE.wood]);
+export function paintPaths(grid, surface, paths, log) {
+  let n = 0;
+  for (const { line, half, unpaved } of paths) {
+    bandLine(grid, line, half, (i) => {
+      const v = surface[i];
+      if (SOFT.has(v) || (unpaved && (v === SURFACE.pavement || v === SURFACE.plaza))) { surface[i] = unpaved ? SURFACE.path : SURFACE.plaza; n++; }
+    });
+  }
+  log(`  ${paths.length} paths, ${(n * grid.res * grid.res / 1e4).toFixed(1)} ha`);
 }

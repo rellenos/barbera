@@ -48,6 +48,47 @@ function mergeAxes(axes) {
   return lines;
 }
 
+// Roundabouts: the OSM ways tagged junction=roundabout, joined into rings, with a circle fitted to them
+// (algebraic least squares). Only rings that really are round (residual under 12 % of the radius) are kept.
+export function findRoundabouts(ways) {
+  const rb = ways.filter((w) => w.tags.junction === 'roundabout' || w.tags.junction === 'circular');
+  const k = (p) => Math.round(p[0] * 2) + ',' + Math.round(p[1] * 2);
+  const parent = rb.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const ends = new Map();
+  rb.forEach((w, i) => { for (const p of [w.line[0], w.line.at(-1)]) { const kk = k(p); if (ends.has(kk)) parent[find(i)] = find(ends.get(kk)); else ends.set(kk, i); } });
+  const groups = new Map();
+  rb.forEach((w, i) => (groups.get(find(i)) || groups.set(find(i), []).get(find(i))).push(w));
+  const out = [];
+  for (const ws of groups.values()) {
+    const pts = ws.flatMap((w) => w.line);
+    if (pts.length < 6) continue;
+    // fit x^2 + y^2 + D x + E y + F = 0 around the mean (normal equations, 3x3, Cramer)
+    const mx = pts.reduce((a, p) => a + p[0], 0) / pts.length, my = pts.reduce((a, p) => a + p[1], 0) / pts.length;
+    let Sxx = 0, Sxy = 0, Syy = 0, Sx = 0, Sy = 0, Sz = 0, Szx = 0, Szy = 0;
+    for (const [px, py] of pts) {
+      const x = px - mx, y = py - my, z = x * x + y * y;
+      Sxx += x * x; Sxy += x * y; Syy += y * y; Sx += x; Sy += y; Sz += z; Szx += z * x; Szy += z * y;
+    }
+    const n = pts.length;
+    const M = [[Sxx, Sxy, Sx], [Sxy, Syy, Sy], [Sx, Sy, n]], v = [-Szx, -Szy, -Sz];
+    const det = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    const d0 = det(M);
+    if (Math.abs(d0) < 1e-9) continue;
+    const col = (j) => M.map((row, i) => row.map((x, jj) => (jj === j ? v[i] : x)));
+    const D = det(col(0)) / d0, E = det(col(1)) / d0, Fc = det(col(2)) / d0;
+    const cx = -D / 2, cy = -E / 2, r = Math.sqrt(Math.max(0, cx * cx + cy * cy - Fc));
+    const rms = Math.sqrt(pts.reduce((a, [px, py]) => a + (Math.hypot(px - mx - cx, py - my - cy) - r) ** 2, 0) / n);
+    // the ring must go most of the way round
+    const angles = pts.map(([px, py]) => Math.atan2(py - my - cy, px - mx - cx)).sort((a, b) => a - b);
+    let gap = angles[0] + 2 * Math.PI - angles.at(-1);
+    for (let i = 1; i < angles.length; i++) gap = Math.max(gap, angles[i] - angles[i - 1]);
+    if (r < 6 || r > 60 || rms > 0.12 * r || gap > Math.PI / 2) continue;
+    out.push({ c: [cx + mx, cy + my], r, tags: ws[0].tags });
+  }
+  return out;
+}
+
 // position and direction at arclength s along a polyline with cumulative lengths cum
 function along(line, cum, s) {
   let i = 1;
@@ -57,26 +98,27 @@ function along(line, cum, s) {
   return { p: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], tx, ty, nx: -ty, ny: tx };
 }
 
-export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log) {
+export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log, extra = {}) {
+  const roundabouts = extra.roundabouts || [], footWays = extra.footWays || [];
   const { w, h, res, minE, maxN } = grid;
   const cellOf = (x, y) => { const c = Math.floor((x - minE) / res), r = Math.floor((maxN - y) / res); return c < 0 || r < 0 || c >= w || r >= h ? -1 : r * w + c; };
   const nearM = (x, y) => { const i = cellOf(x, y); return i < 0 ? 0 : nearBlock[i] * res / 2; }; // metres to blocks/buildings
 
   // ---- OSM tags by proximity ----
   const CELL = 50, index = new Map();
-  for (const way of osmWays) for (let i = 1; i < way.line.length; i++) {
-    const a = way.line[i - 1], b = way.line[i], seg = { a, b, t: way.tags };
+  for (const way of [...osmWays, ...footWays.map((f) => ({ ...f, foot: true }))]) for (let i = 1; i < way.line.length; i++) {
+    const a = way.line[i - 1], b = way.line[i], seg = { a, b, t: way.tags, foot: !!way.foot };
     for (const p of [a, b, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]]) {
       const k = Math.floor(p[0] / CELL) + ',' + Math.floor(p[1] / CELL);
       (index.get(k) || index.set(k, new Set()).get(k)).add(seg);
     }
   }
-  const tagsNear = (p, ux, uy) => {
-    let best = null, bd = 10;
+  const tagsNear = (p, ux, uy, foot = false, maxD = 10) => {
+    let best = null, bd = maxD;
     const cx = Math.floor(p[0] / CELL), cy = Math.floor(p[1] / CELL);
     for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (const s of index.get(cx + dx + ',' + (cy + dy)) || []) {
       const vx = s.b[0] - s.a[0], vy = s.b[1] - s.a[1], L = Math.hypot(vx, vy) || 1;
-      if (Math.abs((vx * ux + vy * uy) / L) < 0.85) continue;
+      if (s.foot !== foot || Math.abs((vx * ux + vy * uy) / L) < 0.85) continue;
       const t = Math.max(0, Math.min(1, ((p[0] - s.a[0]) * vx + (p[1] - s.a[1]) * vy) / (L * L)));
       const d = Math.hypot(p[0] - s.a[0] - vx * t, p[1] - s.a[1] - vy * t);
       if (d < bd) { bd = d; best = s.t; }
@@ -85,7 +127,35 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log) {
   };
 
   // ---- streets with their widths ----
-  const lines = mergeAxes(axesIn).filter((l) => l.line.length >= 2);
+  // roundabouts: the MTM arcs go, the streets that reach the ring are trimmed to it and a true circle is added
+  const onRing = (p) => roundabouts.some((q) => Math.hypot(p[0] - q.c[0], p[1] - q.c[1]) < q.r + 4);
+  const axes = [];
+  for (const a of axesIn) {
+    const flags = a.line.map(onRing);
+    if (flags.filter(Boolean).length >= a.line.length * 0.6) continue; // an arc of the ring (or inside it)
+    let line = a.line.slice(), f = flags.slice();
+    // trim the end runs that lie on or inside a ring, and end the street exactly on the circle
+    for (const end of [0, 1]) {
+      if (end) { line.reverse(); f.reverse(); }
+      if (f[0]) {
+        const q = roundabouts.find((q) => Math.hypot(line[0][0] - q.c[0], line[0][1] - q.c[1]) < q.r + 4);
+        let i = 0;
+        while (i < line.length - 1 && f[i]) i++;
+        line = line.slice(i); f = f.slice(i);
+        const p = line[0], d = Math.hypot(p[0] - q.c[0], p[1] - q.c[1]) || 1;
+        line.unshift([q.c[0] + ((p[0] - q.c[0]) * q.r) / d, q.c[1] + ((p[1] - q.c[1]) * q.r) / d]);
+        f.unshift(false);
+      }
+      if (end) { line.reverse(); f.reverse(); }
+    }
+    if (line.length >= 2) axes.push({ ...a, line });
+  }
+  const lines = mergeAxes(axes).filter((l) => l.line.length >= 2);
+  for (const q of roundabouts) {
+    const n = Math.max(24, Math.round(q.r * 3)), line = [];
+    for (let i = 0; i <= n; i++) { const t = (i / n) * 2 * Math.PI; line.push([q.c[0] + q.r * Math.cos(t), q.c[1] + q.r * Math.sin(t)]); }
+    lines.push({ line, kind: 'urban', ring: q });
+  }
   const streets = [];
   for (const l of lines) {
     const cum = [0];
@@ -95,13 +165,17 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log) {
     const samples = [];
     for (let s = 0; s <= len; s += 4) samples.push(along(l.line, cum, s));
     const mid = samples[samples.length >> 1];
-    const tags = tagsNear(mid.p, mid.tx, mid.ty) || {};
+    let tags = l.ring ? l.ring.tags : tagsNear(mid.p, mid.tx, mid.ty);
+    // a paved axis with no road in OSM but a footway or cycleway along it: a park path, drawn by paintPaths
+    if (!tags && !l.ring && l.kind === 'urban' && tagsNear(mid.p, mid.tx, mid.ty, true, 6)) continue;
+    tags = tags || {};
     const hw = (tags.highway || '').replace(/_link$/, '') || (l.kind === 'motorway' ? 'motorway' : l.kind === 'road' ? 'secondary' : 'residential');
     const std = STD[hw] || STD.default;
     const oneway = tags.oneway === 'yes' || tags.oneway === '-1' || tags.junction === 'roundabout' || hw === 'motorway';
     let lanes = parseInt(tags.lanes, 10);
     if (!(lanes > 0)) lanes = oneway ? (hw === 'motorway' || hw === 'trunk' ? 2 : 1) : 2;
     let half = Math.max(1.75, (lanes * std[0] + (hw === 'motorway' || hw === 'trunk' ? 2.5 : 0)) / 2);
+    if (l.ring) { lanes = parseInt(tags.lanes, 10) > 0 ? parseInt(tags.lanes, 10) : l.ring.r >= 16 ? 2 : 1; half = lanes === 1 ? 2.9 : lanes * 1.75 + 0.3; }
     // in town: near blocks or buildings
     const nears = samples.map((q) => nearM(q.p[0], q.p[1])).sort((a, b) => a - b);
     const near = nears[nears.length >> 1];
@@ -114,7 +188,7 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log) {
         side = Math.max(0.8, avail - half);
       }
     }
-    streets.push({ line: l.line, cum, len, hw, lanes, oneway, half, side, town, kind: l.kind });
+    streets.push({ line: l.line, cum, len, hw, lanes, oneway: oneway || !!l.ring, half, side, town, kind: l.kind, ring: l.ring });
   }
 
   // ---- junctions, from the geometry (the axes do not always share a node) ----
@@ -139,13 +213,14 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log) {
   const inBox = (b, p) => p[0] >= b[0] && p[0] <= b[2] && p[1] >= b[1] && p[1] <= b[3];
   const reachOf = (o) => o.half + 3;
   streets.forEach((st, si) => {
+    if (st.ring) return; // a ring has no ends
     [0, 1].forEach((end) => {
       const p = end ? st.line.at(-1) : st.line[0];
       const touch = [];
       streets.forEach((o, oi) => {
         if (oi === si || !inBox(o.box, p)) return;
         const q = project(o, p);
-        if (q.d <= reachOf(o)) touch.push({ o, s: q.s, atEnd: q.s < 2 || q.s > o.len - 2 });
+        if (q.d <= reachOf(o)) touch.push({ o, s: q.s, atEnd: !o.ring && (q.s < 2 || q.s > o.len - 2) });
       });
       // a single street touching end to end is the same street going on (or a bend), not a junction
       if (!touch.length || (touch.length === 1 && touch[0].atEnd)) return;
@@ -223,12 +298,26 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log) {
     if (p <= 0 && town && surface[i] !== SURFACE.yard && surface[i] !== SURFACE.water && surface[i] !== SURFACE.pitch) surface[i] = SURFACE.pavement;
   }
 
+  // the island in the middle of a roundabout is a lawn
+  for (const st of streets) {
+    if (!st.ring) continue;
+    const { c, r } = st.ring, ri = r - st.half - 0.4;
+    if (ri < 2) continue;
+    const c0 = Math.max(0, Math.floor((c[0] - ri - minE) / res)), c1 = Math.min(w - 1, Math.ceil((c[0] + ri - minE) / res));
+    const r0 = Math.max(0, Math.floor((maxN - c[1] - ri) / res)), r1 = Math.min(h - 1, Math.ceil((maxN - c[1] + ri) / res));
+    for (let rr = r0; rr <= r1; rr++) for (let cc = c0; cc <= c1; cc++) {
+      const i = rr * w + cc;
+      if (!surface[i] || road[i] >= 128 || surface[i] === SURFACE.water) continue;
+      if (Math.hypot(minE + (cc + 0.5) * res - c[0], maxN - (rr + 0.5) * res - c[1]) < ri) surface[i] = SURFACE.green;
+    }
+  }
+
   // ---- markings ----
   const crossings = [], paint = [];
   const seg = (a, b) => paint.push([a, b]);
   for (let si = 0; si < streets.length; si++) {
     const st = streets[si];
-    const canCross = st.town && st.kind === 'urban' && st.side > 0;
+    const canCross = st.town && st.kind === 'urban' && st.side > 0 && !st.ring;
     const edgeIn = st.half - 0.15; // crossing bars stop just inside the kerbs
     const L = (q, o) => [q.p[0] + q.nx * o, q.p[1] + q.ny * o];
     const gaps = []; // stretches without lines: [from, to]
@@ -247,7 +336,7 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log) {
       }
     };
     const room = CROSS_W + 1.2;
-    [0, 1].forEach((end) => {
+    if (!st.ring) [0, 1].forEach((end) => {
       const e = st.ends[end];
       const cross = e.junction && canCross && st.len > e.clear + CROSS_W + 6;
       const g = e.clear + (cross ? room : 1.5);
@@ -293,6 +382,6 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log) {
       }
     }
   }
-  log(`  ${streets.length} streets (${streets.filter((s) => s.town).length} in town), ${(nRoad * res * res / 1e4).toFixed(1)} ha of carriageway, ${crossings.length} crossings, ${paint.length} paint pieces`);
+  log(`  ${roundabouts.length} roundabouts; ${streets.length} streets (${streets.filter((s) => s.town).length} in town), ${(nRoad * res * res / 1e4).toFixed(1)} ha of carriageway, ${crossings.length} crossings, ${paint.length} paint pieces`);
   return { road, crossings, paint };
 }
