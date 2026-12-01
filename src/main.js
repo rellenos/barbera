@@ -92,29 +92,36 @@ function setupScene() {
 
   camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 5, 20000);
   controls = new MapControls(camera, renderer.domElement);
+  // Map-style navigation: drag pans over the ground, right-drag (or Ctrl/Shift + drag) rotates and tilts,
+  // wheel zooms towards the cursor. Touch: one finger pans, two fingers zoom and rotate.
   controls.enableDamping = true;
-  controls.dampingFactor = .08;
-  controls.minDistance = 80;
-  controls.maxDistance = 7000;
-  controls.maxPolarAngle = 1.32;
+  controls.dampingFactor = .14;
+  controls.rotateSpeed = .55;
+  controls.zoomSpeed = 1.3;
+  controls.panSpeed = 1;
+  controls.minDistance = 60;
+  controls.maxDistance = 6500;
+  controls.minPolarAngle = 0;
+  controls.maxPolarAngle = 1.3;
   controls.screenSpacePanning = false;
   controls.zoomToCursor = true;
+  controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
 
   scene.add(new THREE.HemisphereLight('#e6eef7', '#a89a80', 1.15));
-  // low morning sun from the south-east
+  // low morning sun from the south-east; the shadow camera covers the whole frame and stays fixed,
+  // so shadows do not shimmer while the view moves
   sun = new THREE.DirectionalLight('#ffeed6', 3.3);
-  sun.position.set(1800, 1500, 1400);
   sun.castShadow = true;
   const s = sun.shadow;
   s.mapSize.set(4096, 4096);
-  s.camera.left = -3200; s.camera.right = 3200; s.camera.top = 3200; s.camera.bottom = -3200;
-  s.camera.near = 100; s.camera.far = 7000;
-  s.bias = -0.0004; s.normalBias = 1.2;
+  s.camera.left = -3700; s.camera.right = 3700; s.camera.top = 3700; s.camera.bottom = -3700;
+  s.camera.near = 100; s.camera.far = 9000;
+  s.bias = -0.0004; s.normalBias = 1.5;
   scene.add(sun, sun.target);
 
   addEventListener('resize', () => {
     camera.aspect = innerWidth / innerHeight;
-    fitView();
+    camera.updateProjectionMatrix();
     renderer.setSize(innerWidth, innerHeight);
   });
 }
@@ -413,11 +420,18 @@ function select(bi) {
 function setupPicking() {
   const ray = new THREE.Raycaster();
   const ptr = new THREE.Vector2();
-  let down = null;
+  let down = null, active = 0, multi = false;
   const el = renderer.domElement;
-  el.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; });
+  el.addEventListener('pointerdown', (e) => {
+    active++;
+    if (active > 1) multi = true; // a pinch or two-finger rotate is never a tap
+    else { multi = false; down = [e.clientX, e.clientY, performance.now()]; }
+  });
+  el.addEventListener('pointercancel', () => { active = Math.max(0, active - 1); multi = true; });
   el.addEventListener('pointerup', (e) => {
-    if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) return;
+    active = Math.max(0, active - 1);
+    if (multi || !down || e.button > 0 || performance.now() - down[2] > 500
+      || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
     ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
     ray.setFromCamera(ptr, camera);
     const hit = ray.intersectObject(buildingMesh)[0];
@@ -492,20 +506,100 @@ function frameCamera() {
   let sx = 0, sy = 0;
   for (const p of bdata.p) { sx += p[5][0][0]; sy += p[5][0][1]; }
   const cx = sx / bdata.p.length / 10, cz = -sy / bdata.p.length / 10;
-  const ty = heightAt(cx, cz);
-  controls.target.set(cx, ty, cz);
   const phone = innerWidth < 640;
-  camera.position.set(cx + 500, ty + (phone ? 2400 : 1500), cz + (phone ? 2000 : 1800));
-  fitView();
-  controls.update();
-}
-// keep the scene centred in the area not covered by the panel (left on desktop, bottom on phones)
-function fitView() {
+  const dist = phone ? 3600 : 2600, polar = .78, azim = .25;
+  // Put the town in the middle of the part of the screen the panel leaves free: the orbit pivot is shifted
+  // towards the camera on phones (bottom sheet) and to the left on desktop (side panel).
   const panel = $('panel').getBoundingClientRect();
-  const phone = innerWidth < 640;
-  const dx = phone ? 0 : (panel.right + 16) / 2;
-  const dy = phone ? (innerHeight - panel.top) / 2 : 0;
-  camera.setViewOffset(innerWidth, innerHeight, -dx, dy, innerWidth, innerHeight);
+  const mPerPx = (2 * dist * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / innerHeight;
+  const fwd = new THREE.Vector3(-Math.sin(azim), 0, -Math.cos(azim)), right = new THREE.Vector3(Math.cos(azim), 0, -Math.sin(azim));
+  const shift = phone ? fwd.multiplyScalar(-(innerHeight - panel.top) / 2 * mPerPx / Math.cos(polar))
+    : right.multiplyScalar(-(panel.right + 16) / 2 * mPerPx);
+  const tx = cx + shift.x, tz = cz + shift.z;
+  home = { target: new THREE.Vector3(tx, heightAt(tx, tz), tz), dist, polar, azim };
+  controls.target.copy(home.target);
+  camera.position.copy(orbitPosition(home.target, home.dist, home.polar, home.azim));
+  controls.update();
+  sun.target.position.set(0, heightAt(0, 0), 0);
+  sun.position.copy(sun.target.position).add(new THREE.Vector3(1800, 1500, 1400));
+}
+let home;
+const orbitPosition = (target, dist, polar, azim) => new THREE.Vector3(
+  target.x + dist * Math.sin(polar) * Math.sin(azim),
+  target.y + dist * Math.cos(polar),
+  target.z + dist * Math.sin(polar) * Math.cos(azim));
+const orbitOf = () => {
+  const o = camera.position.clone().sub(controls.target);
+  const dist = o.length();
+  return { dist, polar: Math.acos(Math.max(-1, Math.min(1, o.y / dist))), azim: Math.atan2(o.x, o.z) };
+};
+
+// ---------- camera animation (buttons) ----------
+let anim = null;
+function flyTo({ target = controls.target.clone(), dist, polar, azim }, ms = 600) {
+  const o = orbitOf();
+  // shortest way round
+  let a1 = azim ?? o.azim;
+  while (a1 - o.azim > Math.PI) a1 -= 2 * Math.PI;
+  while (a1 - o.azim < -Math.PI) a1 += 2 * Math.PI;
+  anim = {
+    t0: performance.now(), ms,
+    from: { target: controls.target.clone(), ...o },
+    to: {
+      target, azim: a1,
+      dist: Math.max(controls.minDistance, Math.min(controls.maxDistance, dist ?? o.dist)),
+      polar: Math.max(controls.minPolarAngle, Math.min(controls.maxPolarAngle, polar ?? o.polar)),
+    },
+  };
+}
+function stepAnim(now) {
+  if (!anim) return;
+  const k = Math.min(1, (now - anim.t0) / anim.ms), e = k < .5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2;
+  const { from: a, to: b } = anim;
+  const lerp = (x, y) => x + (y - x) * e;
+  const target = a.target.clone().lerp(b.target, e);
+  controls.target.copy(target);
+  camera.position.copy(orbitPosition(target, Math.exp(lerp(Math.log(a.dist), Math.log(b.dist))), lerp(a.polar, b.polar), lerp(a.azim, b.azim)));
+  if (k >= 1) anim = null;
+}
+function setupNav() {
+  const act = {
+    in: () => flyTo({ dist: orbitOf().dist / 1.8 }),
+    out: () => flyTo({ dist: orbitOf().dist * 1.8 }),
+    left: () => flyTo({ azim: orbitOf().azim - Math.PI / 4 }),
+    right: () => flyTo({ azim: orbitOf().azim + Math.PI / 4 }),
+    tilt: () => { const p = orbitOf().polar; flyTo({ polar: p > .3 ? 0.02 : .9 }); },
+    north: () => flyTo({ azim: 0 }),
+    home: () => flyTo(home, 900),
+  };
+  $('nav').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-nav]');
+    if (b) act[b.dataset.nav]();
+  });
+  // any direct manipulation cancels a running animation
+  renderer.domElement.addEventListener('pointerdown', () => { anim = null; hideHelp(); });
+  renderer.domElement.addEventListener('wheel', () => { anim = null; hideHelp(); }, { passive: true });
+  const touch = matchMedia('(pointer: coarse)').matches;
+  $('help').textContent = touch
+    ? 'Un dit per moure · dos dits per fer zoom i girar'
+    : 'Arrossega per moure · clic dret o Ctrl + arrossega per girar i inclinar · roda per fer zoom';
+  $('help').hidden = false;
+  setTimeout(hideHelp, 7000);
+}
+function hideHelp() { $('help').classList.add('gone'); }
+
+// keep the view inside the frame and above the ground, moving camera and target together so the view never jumps
+const _d = new THREE.Vector3();
+const compassEl = $('compass'), tiltEl = document.querySelector('[data-nav="tilt"] .txt');
+function constrainView() {
+  const f = meta.frame, t = controls.target;
+  const minX = f.minE - f.E0, maxX = f.maxE - f.E0, minZ = -(f.maxN - f.N0), maxZ = -(f.minN - f.N0);
+  _d.set(Math.max(minX, Math.min(maxX, t.x)) - t.x, 0, Math.max(minZ, Math.min(maxZ, t.z)) - t.z);
+  // the pivot follows the terrain under it (smoothly)
+  _d.y = (heightAt(t.x + _d.x, t.z + _d.z) - t.y) * .25;
+  if (_d.lengthSq() > 1e-6) { t.add(_d); camera.position.add(_d); }
+  const ground = heightAt(camera.position.x, camera.position.z) + 25;
+  if (camera.position.y < ground) camera.position.y = ground;
 }
 
 function loop(t) {
@@ -513,14 +607,13 @@ function loop(t) {
     const y = Math.round(playFrom + ((t - playT0) / 1000) * ((2026 - PLAY_FROM) / PLAY_SECONDS));
     if (y >= 2026) { setYear(2026); stopPlay(); } else if (y !== state.year) setYear(y);
   }
-  // keep the target inside the frame
-  const f = meta.frame;
-  controls.target.x = Math.max(f.minE - f.E0, Math.min(f.maxE - f.E0, controls.target.x));
-  controls.target.z = Math.max(-(f.maxN - f.N0), Math.min(-(f.minN - f.N0), controls.target.z));
+  stepAnim(t);
   controls.update();
-  // shadow camera follows the view so detail is kept where the user looks
-  sun.target.position.copy(controls.target);
-  sun.position.copy(controls.target).add(new THREE.Vector3(1800, 1500, 1400));
+  constrainView();
+  const o = orbitOf();
+  compassEl.style.transform = `rotate(${o.azim}rad)`;
+  const tilt = o.polar > .3 ? '2D' : '3D';
+  if (tiltEl.textContent !== tilt) tiltEl.textContent = tilt;
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
 }
@@ -542,6 +635,7 @@ function loop(t) {
     buildBuildings();
     setupUI();
     setupPicking();
+    setupNav();
     setMode(state.mode);
     setGround(state.ground);
     setYear(state.year);

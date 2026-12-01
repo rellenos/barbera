@@ -60,6 +60,24 @@
 
   <div id="card" hidden></div>
 
+  <nav id="nav" aria-label="Navegació">
+    <div class="nav-group">
+      <button data-nav="in" aria-label="Apropa" title="Apropa"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg></button>
+      <button data-nav="out" aria-label="Allunya" title="Allunya"><svg viewBox="0 0 16 16"><path d="M3 8h10"/></svg></button>
+    </div>
+    <div class="nav-group">
+      <button data-nav="left" aria-label="Gira a l'esquerra" title="Gira a l'esquerra"><svg viewBox="0 0 16 16"><path d="M5.5 4.5A5 5 0 1 1 3.2 9.5M5.5 4.5H2.5M5.5 4.5V1.5"/></svg></button>
+      <button data-nav="right" aria-label="Gira a la dreta" title="Gira a la dreta"><svg viewBox="0 0 16 16"><path d="M10.5 4.5A5 5 0 1 0 12.8 9.5M10.5 4.5h3M10.5 4.5V1.5"/></svg></button>
+    </div>
+    <div class="nav-group">
+      <button data-nav="north" aria-label="Orienta al nord" title="Orienta al nord"><svg id="compass" viewBox="0 0 16 16"><path d="M8 1.5l3 6.5H5z" class="n"/><path d="M8 14.5L5 8h6z" class="s"/></svg></button>
+      <button data-nav="tilt" aria-label="Vista zenital o inclinada" title="Vista zenital / inclinada"><span class="txt">2D</span></button>
+      <button data-nav="home" aria-label="Torna a la vista inicial" title="Vista inicial"><svg viewBox="0 0 16 16"><path d="M2.5 7.5L8 3l5.5 4.5M4 6.5V13h8V6.5"/></svg></button>
+    </div>
+  </nav>
+
+  <div id="help" hidden></div>
+
   <div id="loader" role="status">
     <div class="ld-mark">Barberà <span>3D</span></div>
     <div class="ld-text" id="ld-text">Carregant…</div>

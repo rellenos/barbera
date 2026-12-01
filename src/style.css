@@ -76,6 +76,25 @@ button { font: inherit; color: inherit; }
 #card .zone small { display: block; color: var(--muted); }
 #card a.ext { font-size: 13px; font-weight: 500; color: var(--accent); }
 
+/* ---------- navigation buttons ---------- */
+#nav { position: fixed; right: 16px; bottom: 16px; display: grid; gap: 8px; }
+.nav-group { display: grid; background: var(--panel); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+.nav-group button { width: 40px; height: 40px; border: 0; background: none; display: grid; place-items: center; cursor: pointer; }
+.nav-group button + button { border-top: 1px solid var(--line); }
+.nav-group button:hover { background: var(--chip); }
+.nav-group svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+#compass { transition: none; }
+#compass .n { fill: var(--accent); stroke: none; }
+#compass .s { fill: var(--muted); stroke: none; }
+.nav-group .txt { font-family: var(--font-display); font-weight: 700; font-size: 15px; }
+
+#help {
+  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: calc(100vw - 32px);
+  background: rgba(27, 29, 33, .86); color: #fff; padding: 8px 14px; border-radius: 999px; font-size: 13px;
+  text-align: center; pointer-events: none; transition: opacity .6s;
+}
+#help.gone { opacity: 0; }
+
 /* ---------- loader ---------- */
 #loader { position: fixed; inset: 0; background: var(--bg); display: grid; place-content: center; justify-items: center; gap: 12px; transition: opacity .5s; z-index: 10; }
 #loader.done { opacity: 0; pointer-events: none; }
@@ -89,5 +108,8 @@ button { font: inherit; color: inherit; }
 @media (max-width: 640px) {
   #panel { top: auto; bottom: 0; left: 0; right: 0; width: auto; max-height: 46dvh; border-radius: 16px 16px 0 0; padding: 14px 16px calc(12px + env(safe-area-inset-bottom)); gap: 14px; }
   #panel h1 { font-size: 26px; }
-  #card { top: 10px; left: 10px; right: 10px; width: auto; max-height: 48dvh; }
+  #card { top: 10px; left: 10px; right: 10px; width: auto; max-height: 48dvh; z-index: 2; }
+  #nav { top: 10px; bottom: auto; right: 10px; gap: 6px; }
+  .nav-group button { width: 38px; height: 38px; }
+  #help { bottom: auto; top: 12px; left: 12px; right: 60px; transform: none; border-radius: 12px; }
 }
