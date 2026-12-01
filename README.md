@@ -27,7 +27,7 @@ Les descàrregues cobreixen el terme més 500 m (memòria cau a `data/raw`); l'e
 
 ## Modes
 
-- Edificis **realistes** (per defecte: façanes clares amb finestres, teula als terrats inclinats, terrats plans de rajola, coberta metàl·lica a la indústria; colors inventats, fets al shader) o amb color per **ús**, **antiguitat**, **plantes** o **potencial** (plantes permeses pel planejament menys les construïdes).
+- Edificis **realistes** (per defecte: façanes clares i llises, teula als terrats inclinats, terrats plans de rajola, coberta metàl·lica a la indústria; colors inventats, fets al shader) o amb color per **ús**, **antiguitat**, **plantes** o **potencial** (plantes permeses pel planejament menys les construïdes).
 - Terra com a **mapa** (tessel·les pròpies), **foto** (ortofoto de l'ICGC) o amb la **qualificació urbanística** de l'AMB.
 - **Línia de temps**: els edificis apareixen segons l'any de construcció.
 - Clic en un edifici: fitxa amb dades del Cadastre, foto de façana i zona urbanística.

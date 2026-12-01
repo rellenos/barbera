@@ -37,7 +37,7 @@ const POTENTIAL = [
   { test: (d) => d >= 3, c: '#2f8f4e', l: '3 o més' },
 ];
 const MODES = {
-  real: { hint: 'Aspecte aproximat: façanes de colors clars amb finestres, teulada de teula als terrats inclinats, terrats plans de rajola i coberta metàl·lica a la indústria. Colors inventats, no són dades.' },
+  real: { hint: 'Aspecte aproximat: façanes de colors clars, teulada de teula als terrats inclinats, terrats plans de rajola i coberta metàl·lica a la indústria. Colors inventats, no són dades.' },
   us: { hint: 'Ús principal segons el Cadastre.' },
   any: { hint: 'Any de construcció segons el Cadastre.' },
   alcada: { hint: 'Plantes sobre rasant de cada part de l\'edifici.' },
@@ -498,7 +498,7 @@ function clipHalf(ring, d, side) {
   return out;
 }
 
-// Realistic look (mode 'real'): the vertex colour is the material colour; the shader adds windows on facades,
+// Realistic look (mode 'real'): the vertex colour is the material colour; the shader adds panels on industrial facades,
 // clay tiles on pitched roofs, tiled flat roofs and corrugated metal on industrial buildings, in world space,
 // fading with the pixel footprint so far away it is plain colour.
 const BUILDING_GLSL = /* glsl */ `
@@ -516,17 +516,7 @@ vec3 buildingDetail(vec3 base) {
       float ln = 1.0 - smoothstep(0.0, 0.04 + fw, abs(fract(u / 1.1) - 0.5) * 1.1 - 0.5);
       return base * (1.0 - 0.10 * ln * k);
     }
-    float fy = fract(hgt / 3.0), fx = fract(u / 3.1 + vSeed);
-    float aa = fw * 0.6;
-    float win = smoothstep(0.30 - aa, 0.30 + aa, fx) * (1.0 - smoothstep(0.72 - aa, 0.72 + aa, fx))
-      * smoothstep(0.30 - aa / 3.0, 0.30 + aa / 3.0, fy) * (1.0 - smoothstep(0.78 - aa / 3.0, 0.78 + aa / 3.0, fy));
-    if (hgt < 2.8) win *= (use == 3 || use == 4) ? 1.0 : 0.0; // shop windows on the ground floor of shops
-    float sill = (1.0 - smoothstep(0.0, 0.03 + aa / 3.0, abs(fy - 0.28))) * step(0.27, fx) * step(fx, 0.75);
-    float band = 1.0 - smoothstep(0.0, 0.03 + aa / 3.0, abs(fy - 0.02)); // floor line
-    float glass = win * k;
-    vec3 c = base * (1.0 - 0.06 * band * k);
-    c = mix(c, base * 1.12, sill * k * 0.6 * (1.0 - glass));
-    return mix(c, vec3(0.10, 0.13, 0.17) + 0.05 * bHash(floor(vec2(u / 3.1, hgt / 3.0)) + vSeed), glass * 0.9); // glass
+    return base; // plain rendered wall
   }
   if (vShade < 0.85) { // pitched roof
     vec2 d = normalize(N.xz + vec2(1e-5));
