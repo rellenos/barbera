@@ -24,11 +24,12 @@ export const SURFACE = {
   path: 15, rail: 16, river: 17, plaza: 18, platform: 19,
   paint: 20, kerb: 21, kerbShadow: 22,
 };
+// base colours of the materials; the viewer adds the texture (asphalt grain, paving joints, grass mottling...)
 export const PALETTE = [
-  '#000000', '#5d6066', '#cfc6b8', '#86a35c', '#5f9a6a', '#58a9cf', '#dad3c7',
-  '#e4ddc0', '#9fbe84', '#cfdfb3', '#b9d79a', '#cbd6bd', '#d8d1c5', '#cbc5bb', '#e7e1d4',
-  '#d6c8b0', '#7d7872', '#8fc0dc', '#ddd6ca', '#cfc8bc',
-  '#f2f0ea', '#e8e3da', '#41444a',
+  '#000000', '#4f5257', '#cdc1af', '#7c9a4d', '#4f8f58', '#3f8db3', '#d4cab9',
+  '#cbbd92', '#6b8a4a', '#a3b672', '#8cab5a', '#b6c0a2', '#b9ae9c', '#5a5d62', '#d2c5a9',
+  '#c8b18c', '#6f6a63', '#5a9bbf', '#d8cebd', '#c4baa9',
+  '#ecebe5', '#e8e3da', '#41444a',
 ];
 const AREA_ORDER = ['farm', 'grass', 'wood', 'park', 'cemetery', 'railarea', 'parking', 'plaza', 'platform', 'water'];
 const ROAD_HALF = { hw1: 10, hw2: 6.5, hw3: 4.25, hw4: 2.5, hwp: 3.5 };

@@ -562,6 +562,95 @@ function buildBuildings() {
   scene.add(buildingMesh);
 }
 
+// ---------- ground materials (map view) ----------
+// The tiles give the base colour with smooth edges, and in their alpha the surface class of each pixel
+// (128 + 4 x code, see scripts/tiles.mjs). The shader reads that class with texelFetch and adds the texture of
+// the material in world space: asphalt grain and wear, panot paving with joints, mottled grass, soil, ballast and
+// water. Fine detail fades out with the pixel footprint (fwidth), so it is crisp close up and never shimmers.
+const GROUND_GLSL = /* glsl */ `
+varying vec3 vWorldG;
+float gHash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float gNoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(gHash(i), gHash(i + vec2(1.0, 0.0)), u.x), mix(gHash(i + vec2(0.0, 1.0)), gHash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float gFbm(vec2 p) { float v = 0.0, a = 0.5; for (int k = 0; k < 4; k++) { v += a * gNoise(p); p = p * 2.03 + 17.1; a *= 0.5; } return v / 0.9375; }
+// 1 on the joints of a grid of square slabs of side s (anti-aliased with the pixel footprint fw)
+float gJoints(vec2 p, float s, float wdt, float fw) {
+  vec2 q = abs(fract(p / s + 0.5) - 0.5) * s;
+  float d = min(q.x, q.y);
+  return 1.0 - smoothstep(wdt, wdt + fw * 1.5, d);
+}
+vec3 groundDetail(int id, vec2 P, float fw) {
+  float fine = 1.0 - smoothstep(0.03, 0.25, fw);   // grain-size detail
+  float mid = 1.0 - smoothstep(0.08, 0.8, fw);     // slab-size detail
+  if (id == 1 || id == 13) { // asphalt
+    float wear = gFbm(P * 0.18), spots = gFbm(P * 0.9 + 3.1);
+    float grain = (gHash(floor(P * 25.0)) - 0.5) * 0.10 * fine;
+    return vec3(0.90 + 0.14 * wear + 0.05 * (spots - 0.5) + grain);
+  }
+  if (id == 2 || id == 18 || id == 19) { // panot paving, 0.33 m slabs
+    vec2 cell = floor(P / 0.33);
+    float tint = 0.96 + 0.07 * gHash(cell) * mid + 0.04 * (gFbm(P * 0.3) - 0.5);
+    float j = gJoints(P, 0.33, 0.012, fw) * mid;
+    float dots = (gHash(floor(P * 30.0)) - 0.5) * 0.05 * fine;
+    return vec3((tint + dots) * (1.0 - 0.16 * j));
+  }
+  if (id == 6) { // yards and courtyards: larger concrete slabs
+    float j = gJoints(P, 1.2, 0.02, fw) * mid;
+    return vec3((0.95 + 0.08 * gFbm(P * 0.4) + (gHash(floor(P * 20.0)) - 0.5) * 0.05 * fine) * (1.0 - 0.10 * j));
+  }
+  if (id == 3 || id == 9 || id == 10 || id == 11) { // grass: two-tone mottling, drier patches
+    float m = gFbm(P * 0.22), m2 = gFbm(P * 1.6 + 7.0);
+    float blades = (gHash(floor(P * 18.0)) - 0.5) * 0.12 * fine;
+    vec3 dry = vec3(1.10, 1.05, 0.80), lush = vec3(0.86, 0.94, 0.86);
+    return mix(lush, dry, smoothstep(0.35, 0.75, m)) * (0.94 + 0.12 * m2 + blades);
+  }
+  if (id == 4) { // sports pitch: mowing stripes
+    float s = step(0.5, fract(P.x / 6.0));
+    return vec3(0.95 + 0.07 * s + 0.04 * (gFbm(P * 0.8) - 0.5));
+  }
+  if (id == 8) { // woodland floor
+    float m = gFbm(P * 0.35);
+    return vec3(0.78 + 0.30 * m + (gHash(floor(P * 12.0)) - 0.5) * 0.10 * fine);
+  }
+  if (id == 7 || id == 14 || id == 15 || id == 12) { // fields, bare ground, tracks
+    float m = gFbm(P * 0.15), m2 = gFbm(P * 1.3 + 5.0);
+    float rows = id == 7 ? 0.04 * sin(P.x * 3.3 + 2.0 * gNoise(P * 0.05)) * mid : 0.0;
+    return vec3(0.90 + 0.14 * m + 0.06 * (m2 - 0.5) + rows + (gHash(floor(P * 22.0)) - 0.5) * 0.08 * fine);
+  }
+  if (id == 16) { // ballast
+    return vec3(0.85 + 0.30 * gHash(floor(P * 12.0)) * mid);
+  }
+  if (id == 5 || id == 17) { // water
+    float w = gFbm(P * 0.6 + vec2(0.0, 3.0));
+    return vec3(0.92 + 0.14 * w);
+  }
+  if (id == 20) { // worn paint
+    return vec3(0.93 + 0.10 * gFbm(P * 3.0));
+  }
+  return vec3(1.0);
+}
+`;
+function groundShader(shader) {
+  shader.vertexShader = shader.vertexShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 vWorldG;')
+    .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWorldG = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+  shader.fragmentShader = shader.fragmentShader
+    .replace('#include <common>', '#include <common>\n#ifdef GROUND_DETAIL\n' + GROUND_GLSL + '\n#endif')
+    .replace('#include <map_fragment>', `#include <map_fragment>
+#ifdef GROUND_DETAIL
+  {
+    ivec2 ts = textureSize(map, 0);
+    ivec2 tc = clamp(ivec2(vMapUv * vec2(ts)), ivec2(0), ts - 1);
+    int id = int(floor((texelFetch(map, tc, 0).a * 255.0 - 128.0) / 4.0 + 0.5));
+    vec2 P = mod(vWorldG.xz, 2000.0);
+    float fw = length(fwidth(vWorldG.xz));
+    diffuseColor.rgb *= groundDetail(id, P, fw);
+  }
+#endif`);
+}
+
 // ---------- ground tiles (scripts/tiles.mjs) ----------
 // The ground is the relief cut into square tiles, each with its own image: more detail near the camera, like a
 // web map. 'mapa' uses our own tiles (surface classes, crossings, road markings and kerbs, transparent outside
@@ -640,7 +729,10 @@ function setupTiles() {
     g.setAttribute('uv1', new THREE.Float32BufferAttribute(uv1, 2));
     g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
     g.setIndex(idx);
-    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ alphaTest: 0.5, side: THREE.DoubleSide }));
+    // alphaTest below the class alphas (>= 0.5) of the map tiles: only the outside (0) is cut
+    const mat = new THREE.MeshLambertMaterial({ alphaTest: 0.3, side: THREE.DoubleSide });
+    mat.onBeforeCompile = groundShader;
+    const m = new THREE.Mesh(g, mat);
     m.receiveShadow = true;
     m.userData = { z, x, y, src: null };
     return m;
@@ -737,6 +829,7 @@ function setupTiles() {
           if (old && old !== tex && old.userData.window) old.dispose();
           m.material.map = tex;
           m.material.alphaMap = mode === 'foto' ? maskTex : null;
+          m.material.defines = mode === 'foto' ? {} : { GROUND_DETAIL: '' };
           m.material.needsUpdate = true;
           m.userData.src = src;
         }

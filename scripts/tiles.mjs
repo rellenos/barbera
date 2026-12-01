@@ -12,6 +12,9 @@ import { SURFACE, PALETTE } from './ground.mjs';
 export const TILE_PX = 512;
 export const ROOT = 8192;
 export const MAX_Z = 6;
+// alpha of a pixel = 128 + 4 x surface code of the strongest class there (0 = outside): the viewer reads it with
+// texelFetch to choose the material, while the colour channels keep the smooth, anti-aliased edges
+const SURFACE_ALPHA = (code) => (code ? 128 + 4 * code : 0);
 
 // ---------- indexed PNG ----------
 const CRC = new Int32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c; });
@@ -22,11 +25,12 @@ function chunk(type, data) {
   const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td));
   return Buffer.concat([len, td, crc]);
 }
+// palette: [{ hex, a }]; the alpha of each entry carries the surface class (see SURFACE_ALPHA)
 function png8(w, h, idx, palette) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 3; // 8 bit, indexed
-  const plte = Buffer.from(palette.flatMap((hex) => [1, 3, 5].map((k) => parseInt(hex.slice(k, k + 2), 16))));
-  const trns = Buffer.from([0]); // index 0 is transparent, the rest opaque
+  const plte = Buffer.from(palette.flatMap(({ hex }) => [1, 3, 5].map((k) => parseInt(hex.slice(k, k + 2), 16))));
+  const trns = Buffer.from(palette.map(({ a }) => a));
   const raw = Buffer.alloc((w + 1) * h);
   for (let y = 0; y < h; y++) { raw[y * (w + 1)] = 0; idx.copy ? idx.copy(raw, y * (w + 1) + 1, y * w, y * w + w) : raw.set(idx.subarray(y * w, y * w + w), y * (w + 1) + 1); }
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('PLTE', plte),
@@ -64,7 +68,7 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
   const at = (c, r) => (c < 0 || r < 0 || c >= w || r >= h ? 0 : surface[r * w + c]);
   const W = frame.maxE - frame.minE, H = frame.maxN - frame.minN;
   const N = TILE_PX, N2 = N * 2;
-  const rgb = new Float32Array(N * N * 3), cov = new Uint8Array(N2 * N2), out = new Uint8Array(N * N);
+  const rgb = new Float32Array(N * N * 3), cov = new Uint8Array(N2 * N2), out = new Uint8Array(N * N), cls = new Uint8Array(N * N);
   const votes = new Float32Array(32);
   const SIGMA = 0.7; // cells (0.35 m) of smoothing for the class edges at the fine levels
   const G = 1 / (2 * SIGMA * SIGMA);
@@ -145,6 +149,7 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
           for (let c = 0; c < 32; c++) { const v = votes[c]; if (v > wA) { Bc = A; wB = wA; A = c; wA = v; } else if (v > wB) { Bc = c; wB = v; } }
         }
         const o = (py * N + px) * 3;
+        cls[py * N + px] = A;
         if (!A) { rgb[o] = -1; continue; } // outside: transparent
         any = true;
         let r = COL[A][0], g = COL[A][1], b = COL[A][2];
@@ -170,18 +175,18 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
       let shift = 0, palette, ok = false;
       while (!ok) {
         const map = new Map();
-        palette = ['#000000'];
+        palette = [{ hex: '#000000', a: 0 }];
         ok = true;
         for (let i = 0; i < N * N; i++) {
           if (rgb[i * 3] < 0) { out[i] = 0; continue; }
           const rr = (Math.round(rgb[i * 3]) >> shift) << shift, gg = (Math.round(rgb[i * 3 + 1]) >> shift) << shift, bb = (Math.round(rgb[i * 3 + 2]) >> shift) << shift;
-          const key = (rr << 16) | (gg << 8) | bb;
+          const col = (rr << 16) | (gg << 8) | bb, key = col * 32 + cls[i];
           let idx = map.get(key);
           if (idx === undefined) {
             if (palette.length >= 256) { ok = false; break; }
             idx = palette.length;
             map.set(key, idx);
-            palette.push('#' + key.toString(16).padStart(6, '0'));
+            palette.push({ hex: '#' + col.toString(16).padStart(6, '0'), a: SURFACE_ALPHA(cls[i]) });
           }
           out[i] = idx;
         }
