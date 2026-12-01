@@ -2,7 +2,9 @@
 
 Barberà del Vallès en 3D, construïda amb dades obertes. Eina no oficial.
 
-- **Edificis**: Cadastre (INSPIRE Buildings): planta, nombre de plantes, ús, any de construcció, habitatges i superfície. L'alçada s'estima a partir de les plantes.
+- **Edificis**: Cadastre (INSPIRE Buildings): planta, nombre de plantes, ús, any de construcció, habitatges i superfície.
+- **Alçades i cobertes**: ICGC, models de superfícies i del terreny del vol LiDAR de l'AMB 2022 (25 cm, GeoTIFF optimitzat per al núvol). Es llegeix la vista general d'1 m només de la zona amb peticions per rangs (`geotiff`). Per a cada part d'edifici s'ajusta una coberta plana, a dues aigües o a una vessant; on no hi ha dades (parts petites o edificis posteriors al 2022) l'alçada s'estima per les plantes.
+- **Arbres**: vegetació de més de 2,5 m (LiDAR menys terreny) amb NDVI > 0,12 a l'ortofoto infraroja de l'ICGC (WMS, 2022), fora dels edificis. Cada màxim local és un arbre i la capçada surt de les cel·les més properes.
 - **Relleu**: ICGC, model d'elevacions del terreny de 5 m (WCS).
 - **Planejament**: AMB, planejament urbanístic refós (qualificació i volumetria). Sense valor normatiu.
 - **Carrers, verd, aigua i tren**: © OpenStreetMap (Overpass).

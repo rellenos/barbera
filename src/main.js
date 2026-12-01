@@ -51,9 +51,9 @@ const ROAD_W = { hw1: 20, hw2: 13, hw3: 8.5, hw4: 5, hwp: 7 };
 
 // ---------- state ----------
 const state = {
-  mode: 'us', ground: 'mapa', year: 2026, playing: false, selected: -1,
+  mode: 'us', ground: 'mapa', year: 2026, playing: false, selected: -1, trees: true,
 };
-let meta, terrain, bdata, zones = [], osm = [];
+let meta, terrain, bdata, zones = [], osm = [], treeData = new Float32Array(0), treeGroup;
 let renderer, scene, camera, controls, sun, groundTex, groundCanvas, buildingMesh, buildingMat;
 let partStart; // Int32Array, first vertex of each part (+ sentinel)
 let heightAt; // (x, z) -> y
@@ -68,7 +68,8 @@ async function load() {
     fetch(DATA + 'buildings.json').then((r) => r.json()),
     fetch(DATA + 'zones.json').then((r) => r.json()).catch(() => []),
     fetch(DATA + 'osm.json').then((r) => (r.ok ? r.json() : [])).catch(() => []),
-  ]);
+    fetch(DATA + 'trees.bin').then((r) => (r.ok ? r.arrayBuffer() : new ArrayBuffer(0))).catch(() => new ArrayBuffer(0)),
+  ]).then((all) => { treeData = new Float32Array(all.pop()); return all; });
   meta = m; terrain = new Uint16Array(t); bdata = b; zones = z; osm = o;
   $('generated').textContent = 'dades de ' + new Date(meta.generated).toLocaleDateString('ca', { month: 'long', year: 'numeric' });
 }
@@ -76,10 +77,12 @@ async function load() {
 // ---------- scene ----------
 function setupScene() {
   renderer = new THREE.WebGLRenderer({ antialias: true });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setPixelRatio(maxRatio);
   renderer.setSize(innerWidth, innerHeight);
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  // the scene is static: the shadow map is redrawn only when buildings or trees change (see invalidate(true))
+  renderer.shadowMap.autoUpdate = false;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.05;
@@ -123,6 +126,7 @@ function setupScene() {
     camera.aspect = innerWidth / innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(innerWidth, innerHeight);
+    invalidate();
   });
 }
 
@@ -131,19 +135,21 @@ function buildTerrain() {
   const { nx, ny, cell } = meta.terrain;
   const f = meta.frame;
   const x0 = f.minE - f.E0, zN = -(f.maxN - f.N0); // north-west corner
-  const pos = new Float32Array(nx * ny * 3), uv = new Float32Array(nx * ny * 2);
-  for (let r = 0; r < ny; r++) for (let c = 0; c < nx; c++) {
-    const i = r * nx + c;
-    pos[i * 3] = x0 + c * cell;
-    pos[i * 3 + 1] = terrain[i] / 100;
-    pos[i * 3 + 2] = zN + r * cell;
-    uv[i * 2] = c / (nx - 1);
-    uv[i * 2 + 1] = 1 - r / (ny - 1);
+  // the mesh uses every other sample (20 m): the relief is gentle and it is a quarter of the triangles
+  const S = 2, mx = Math.floor((nx - 1) / S) + 1, my = Math.floor((ny - 1) / S) + 1;
+  const pos = new Float32Array(mx * my * 3), uv = new Float32Array(mx * my * 2);
+  for (let r = 0; r < my; r++) for (let c = 0; c < mx; c++) {
+    const i = r * mx + c, sc = Math.min(nx - 1, c * S), sr = Math.min(ny - 1, r * S);
+    pos[i * 3] = x0 + sc * cell;
+    pos[i * 3 + 1] = terrain[sr * nx + sc] / 100;
+    pos[i * 3 + 2] = zN + sr * cell;
+    uv[i * 2] = sc / (nx - 1);
+    uv[i * 2 + 1] = 1 - sr / (ny - 1);
   }
-  const idx = new Uint32Array((nx - 1) * (ny - 1) * 6);
+  const idx = new Uint32Array((mx - 1) * (my - 1) * 6);
   let k = 0;
-  for (let r = 0; r < ny - 1; r++) for (let c = 0; c < nx - 1; c++) {
-    const a = r * nx + c, b = a + 1, d = a + nx, e = d + 1;
+  for (let r = 0; r < my - 1; r++) for (let c = 0; c < mx - 1; c++) {
+    const a = r * mx + c, b = a + 1, d = a + mx, e = d + 1;
     idx[k++] = a; idx[k++] = d; idx[k++] = b;
     idx[k++] = b; idx[k++] = d; idx[k++] = e;
   }
@@ -155,7 +161,8 @@ function buildTerrain() {
 
   groundCanvas = document.createElement('canvas');
   const W = f.maxE - f.minE, H = f.maxN - f.minN;
-  const max = Math.min(renderer.capabilities.maxTextureSize, 8192);
+  // about 1 m per pixel on desktop; phones and small GPUs get 4096
+  const max = Math.min(renderer.capabilities.maxTextureSize, matchMedia('(pointer: coarse)').matches ? 4096 : 6144);
   const scale = Math.min(max / W, max / H, 1.5);
   groundCanvas.width = Math.round(W * scale);
   groundCanvas.height = Math.round(H * scale);
@@ -254,6 +261,7 @@ function drawGround() {
   ctx.stroke();
   ctx.setLineDash([]);
   groundTex.needsUpdate = true;
+  invalidate();
 }
 
 // ---------- buildings ----------
@@ -265,42 +273,101 @@ const partHeight = (floors, use) => {
   return 3.05 * floors + 1;
 };
 
+// Roof from the LiDAR fit (see scripts/lidar.mjs): [0, z] flat; [1, z, s, nx, ny, px, py] gable z - s|d|;
+// [2, ...] shed z + s d; d = n · (p - p0). Heights in dm above the terrain base, slope and normal in thousandths.
+function roofFunction(roof, y0, fallback) {
+  const minTop = y0 + 2;
+  if (!roof) { const f = () => fallback; f.d = () => 0; return f; }
+  const z = roof[1] / 10;
+  if (roof[0] === 0) { const f = () => Math.max(minTop, z); f.d = () => 0; return f; }
+  const s = roof[2] / 1000, nx = roof[3] / 1000, ny = roof[4] / 1000, px = roof[5] / 10, py = roof[6] / 10;
+  const d = (x, y) => nx * (x - px) + ny * (y - py);
+  const f = roof[0] === 1 ? (x, y) => Math.max(minTop, z - s * Math.abs(d(x, y))) : (x, y) => Math.max(minTop, z + s * d(x, y));
+  f.d = d;
+  return f;
+}
+// insert the points where the outline crosses the ridge line (d = 0)
+function splitAtRidge(ring, d) {
+  const out = [];
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], b = ring[(i + 1) % ring.length];
+    const da = d(a.x, a.y), db = d(b.x, b.y);
+    out.push(a);
+    if ((da > 1e-6 && db < -1e-6) || (da < -1e-6 && db > 1e-6)) {
+      const t = da / (da - db);
+      out.push(new THREE.Vector2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+    }
+  }
+  return out;
+}
+// part of the outline on one side of the ridge (Sutherland–Hodgman against the line d = 0)
+function clipHalf(ring, d, side) {
+  const out = [];
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], b = ring[(i + 1) % ring.length];
+    const da = side * d(a.x, a.y), db = side * d(b.x, b.y);
+    if (da >= -1e-6) out.push(a);
+    if ((da > 1e-6 && db < -1e-6) || (da < -1e-6 && db > 1e-6)) {
+      const t = da / (da - db);
+      out.push(new THREE.Vector2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+    }
+  }
+  return out;
+}
+
 function buildBuildings() {
   const B = bdata.b, P = bdata.p;
-  const pos = [], nrm = [], year = [], baseY = [];
+  const pos = [], nrm = [], year = [], baseY = [], shade = [];
   partStart = new Int32Array(P.length + 1);
   const v2 = (x, y) => new THREE.Vector2(x, y);
+  const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _n = new THREE.Vector3();
   for (let pi = 0; pi < P.length; pi++) {
     partStart[pi] = pos.length / 3;
-    const [bi, floors, , ground, , rings] = P[pi];
+    const [bi, floors, , ground, , rings, roof] = P[pi];
     const bld = B[bi];
-    const y0 = ground / 10, y1 = y0 + partHeight(floors, bld[1]), yb = y0 - 2;
+    const y0 = ground / 10, yb = y0 - 2;
     const yr = bld[2] || 0;
+    // roof height at a point (metres, E/N relative to the scene origin)
+    const zOf = roofFunction(roof, y0, y0 + partHeight(floors, bld[1]));
     // rings in metres; outer CCW, holes CW (in E/N)
-    const rr = rings.map((r, k) => {
+    let rr = rings.map((r, k) => {
       const pts = [];
       for (let i = 0; i < r.length; i += 2) pts.push(v2(r[i] / 10, r[i + 1] / 10));
       const cw = THREE.ShapeUtils.isClockWise(pts);
       if ((k === 0 && cw) || (k > 0 && !cw)) pts.reverse();
       return pts;
     });
-    // walls
+    // a gable roof needs the ridge points on the outline so walls get their triangular gables
+    if (roof && roof[0] === 1) rr = [splitAtRidge(rr[0], zOf.d)];
+    // walls (top follows the roof)
     for (const ring of rr) {
       for (let i = 0; i < ring.length; i++) {
         const a = ring[i], b = ring[(i + 1) % ring.length];
         const dE = b.x - a.x, dN = b.y - a.y, len = Math.hypot(dE, dN) || 1;
         const nx = dN / len, nz = dE / len; // right-hand normal in E/N, mapped to x/z (z = -N)
         const ax = a.x, az = -a.y, bx = b.x, bz = -b.y;
-        pos.push(ax, yb, az, bx, yb, bz, bx, y1, bz, ax, yb, az, bx, y1, bz, ax, y1, az);
-        for (let k = 0; k < 6; k++) { nrm.push(nx, 0, nz); year.push(yr); baseY.push(yb); }
+        const ya = zOf(a.x, a.y), yb2 = zOf(b.x, b.y);
+        pos.push(ax, yb, az, bx, yb, bz, bx, yb2, bz, ax, yb, az, bx, yb2, bz, ax, ya, az);
+        for (let k = 0; k < 6; k++) { nrm.push(nx, 0, nz); year.push(yr); baseY.push(yb); shade.push(1); }
       }
     }
-    // roof
-    const tris = THREE.ShapeUtils.triangulateShape(rr[0], rr.slice(1));
-    const flat = rr.flat();
-    for (const t of tris) for (const k of t) {
-      pos.push(flat[k].x, y1, -flat[k].y);
-      nrm.push(0, 1, 0); year.push(yr); baseY.push(yb);
+    // roof: one planar polygon, or the two halves of a gable
+    const pieces = roof && roof[0] === 1
+      ? [clipHalf(rr[0], zOf.d, 1), clipHalf(rr[0], zOf.d, -1)].filter((p) => p.length >= 3).map((p) => [p])
+      : [rr];
+    for (const piece of pieces) {
+      const tris = THREE.ShapeUtils.triangulateShape(piece[0], piece.slice(1));
+      const flat = piece.flat();
+      for (const t of tris) {
+        const P3 = t.map((k) => [flat[k].x, zOf(flat[k].x, flat[k].y), -flat[k].y]);
+        _a.set(P3[1][0] - P3[0][0], P3[1][1] - P3[0][1], P3[1][2] - P3[0][2]);
+        _b.set(P3[2][0] - P3[0][0], P3[2][1] - P3[0][1], P3[2][2] - P3[0][2]);
+        _n.crossVectors(_a, _b).normalize();
+        if (_n.y < 0) _n.negate();
+        if (!Number.isFinite(_n.y)) _n.set(0, 1, 0);
+        const sh = roof && roof[0] ? 0.8 : 0.92; // pitched roofs darker than flat ones
+        for (const p of P3) { pos.push(p[0], p[1], p[2]); nrm.push(_n.x, _n.y, _n.z); year.push(yr); baseY.push(yb); shade.push(sh); }
+      }
     }
   }
   partStart[P.length] = pos.length / 3;
@@ -310,6 +377,7 @@ function buildBuildings() {
   g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(pos.length), 3));
   g.setAttribute('aYear', new THREE.Float32BufferAttribute(year, 1));
   g.setAttribute('aBase', new THREE.Float32BufferAttribute(baseY, 1));
+  g.setAttribute('aShade', new THREE.Float32BufferAttribute(shade, 1));
   g.computeBoundingSphere();
 
   const uYear = { value: state.year };
@@ -318,6 +386,15 @@ function buildBuildings() {
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nattribute float aYear;\nattribute float aBase;\nuniform float uYear;')
       .replace('#include <begin_vertex>', '#include <begin_vertex>\nfloat grow = clamp((uYear - aYear) / 2.0 + 1.0, 0.0, 1.0);\ntransformed.y = mix(aBase, transformed.y, grow);');
+    // roofs a little darker than walls (aShade), so their shape reads in every colour mode
+    if (shader.fragmentShader.includes('#include <color_fragment>')) {
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute float aShade;\nvarying float vShade;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvShade = aShade;');
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying float vShade;')
+        .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb *= vShade;');
+    }
   };
   buildingMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
   buildingMat.onBeforeCompile = grow;
@@ -329,6 +406,47 @@ function buildBuildings() {
   depth.onBeforeCompile = grow;
   buildingMesh.customDepthMaterial = depth;
   scene.add(buildingMesh);
+}
+
+// ---------- trees (LiDAR canopy + infrared orthophoto, see scripts/lidar.mjs) ----------
+// trees.bin: Float32 [x, y (m, E/N from the origin), ground z, height, crown radius] per tree
+function buildTrees() {
+  const n = treeData.length / 5;
+  if (!n) return;
+  const crownGeo = new THREE.IcosahedronGeometry(1, 0);
+  const trunkGeo = new THREE.CylinderGeometry(0.5, 0.7, 1, 5, 1, true).translate(0, 0.5, 0);
+  const crownMat = new THREE.MeshLambertMaterial({ flatShading: true });
+  const trunkMat = new THREE.MeshLambertMaterial({ color: '#7a6450' });
+  const crowns = new THREE.InstancedMesh(crownGeo, crownMat, n);
+  const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, n);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3(), c = new THREE.Color();
+  const greens = ['#5f8f3e', '#6f9a45', '#4f7f3a', '#7ea24c', '#58863f'].map((h) => new THREE.Color(h));
+  const up = new THREE.Vector3(0, 1, 0);
+  for (let i = 0; i < n; i++) {
+    const x = treeData[i * 5], y = treeData[i * 5 + 1], z = treeData[i * 5 + 2], h = treeData[i * 5 + 3], r = treeData[i * 5 + 4];
+    const crownH = Math.min(h * 0.75, r * 2.4), cy = z + h - crownH / 2;
+    const rnd = Math.sin(i * 12.9898) * 43758.5453 % 1;
+    q.setFromAxisAngle(up, rnd * Math.PI * 2);
+    m.compose(p.set(x, cy, -y), q, s.set(r, crownH / 2, r));
+    crowns.setMatrixAt(i, m);
+    c.copy(greens[Math.floor(Math.abs(rnd) * greens.length)]).multiplyScalar(h > 12 ? 0.85 : 1);
+    crowns.setColorAt(i, c);
+    const tw = Math.max(0.18, Math.min(0.5, h / 40));
+    m.compose(p.set(x, z - 0.5, -y), q, s.set(tw, h - crownH + 1, tw));
+    trunks.setMatrixAt(i, m);
+  }
+  for (const im of [crowns, trunks]) { im.castShadow = true; im.receiveShadow = true; im.computeBoundingSphere(); }
+  treeGroup = new THREE.Group();
+  treeGroup.add(crowns, trunks);
+  treeGroup.visible = state.trees;
+  scene.add(treeGroup);
+  $('trees-count').textContent = new Intl.NumberFormat('ca').format(n);
+}
+function setTrees(on) {
+  state.trees = on;
+  $('trees').checked = on;
+  if (treeGroup) treeGroup.visible = on;
+  invalidate(true);
 }
 
 const hex = (c) => new THREE.Color(c);
@@ -359,6 +477,7 @@ function paintBuildings() {
     for (let v = partStart[pi]; v < partStart[pi + 1]; v++) col.setXYZ(v, c.r, c.g, c.b);
   }
   col.needsUpdate = true;
+  invalidate();
 }
 
 // ---------- legend ----------
@@ -392,9 +511,14 @@ function showCard(bi) {
   const zone = b[5] >= 0 ? meta.zones[b[5]] : null;
   const fmt = new Intl.NumberFormat('ca');
   const ref = b[0];
+  const ROOF_NAMES = ['plana', 'a dues aigües', 'a una vessant'];
+  let top = null;
+  for (const p of parts) if (p[6] && (!top || p[6][1] - p[3] > top.h * 10)) top = { h: (p[6][1] - p[3]) / 10, t: p[6][0] };
   const rows = [
     ['Any de construcció', b[2] ? b[2] : '—'],
     ['Plantes', maxF > 0 ? maxF : '—'],
+    ['Alçada (LiDAR 2022)', top ? fmt.format(Math.round(top.h * 10) / 10) + ' m' : '—'],
+    ['Coberta', top ? ROOF_NAMES[top.t] : '—'],
     ['Plantes permeses', allowed > 0 ? allowed : '—'],
     ['Habitatges', b[3] ? fmt.format(b[3]) : '—'],
     ['Superfície construïda', b[4] ? fmt.format(b[4]) + ' m²' : '—'],
@@ -470,6 +594,7 @@ function setYear(y) {
   const built = bdata.b.filter((b) => b[2] && b[2] <= y).length;
   const fmt = new Intl.NumberFormat('ca');
   $('year-hint').textContent = `${fmt.format(built)} edificis construïts fins al ${y}`;
+  invalidate(true);
 }
 function writeHash() {
   history.replaceState(null, '', '#' + state.mode + (state.ground !== 'mapa' ? '/' + state.ground : ''));
@@ -484,6 +609,7 @@ function setupUI() {
   $('ground').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setGround(b.dataset.ground); });
   $('year').addEventListener('input', (e) => { stopPlay(); setYear(+e.target.value); });
   $('play').addEventListener('click', () => (state.playing ? stopPlay() : startPlay()));
+  $('trees').addEventListener('change', (e) => setTrees(e.target.checked));
 }
 let playT0 = 0, playFrom = 0;
 const PLAY_FROM = 1900, PLAY_SECONDS = 14;
@@ -597,25 +723,52 @@ function constrainView() {
   _d.set(Math.max(minX, Math.min(maxX, t.x)) - t.x, 0, Math.max(minZ, Math.min(maxZ, t.z)) - t.z);
   // the pivot follows the terrain under it (smoothly)
   _d.y = (heightAt(t.x + _d.x, t.z + _d.z) - t.y) * .25;
-  if (_d.lengthSq() > 1e-6) { t.add(_d); camera.position.add(_d); }
+  let moved = false;
+  if (_d.lengthSq() > 1e-4) { t.add(_d); camera.position.add(_d); moved = true; }
   const ground = heightAt(camera.position.x, camera.position.z) + 25;
-  if (camera.position.y < ground) camera.position.y = ground;
+  if (camera.position.y < ground) { camera.position.y = ground; moved = true; }
+  return moved;
 }
 
+// ---------- rendering on demand ----------
+// Nothing is drawn while the view is still. invalidate(true) also redraws the (static) shadow map.
+let dirty = true;
+function invalidate(shadows = false) {
+  dirty = true;
+  if (shadows && renderer) renderer.shadowMap.needsUpdate = true;
+}
+// adaptive resolution: on slow GPUs with high-density screens drop the pixel ratio while frames are slow
+const maxRatio = Math.min(devicePixelRatio, 2);
+let frameAvg = 16, lastT = 0, ratioCheck = 0;
+function adaptResolution(t) {
+  const dt = t - lastT;
+  lastT = t;
+  if (dt > 0 && dt < 200) frameAvg = frameAvg * .9 + dt * .1;
+  if (t - ratioCheck < 1500) return;
+  ratioCheck = t;
+  const r = renderer.getPixelRatio();
+  if (frameAvg > 30 && r > 1) renderer.setPixelRatio(Math.max(1, r - .25));
+  else if (frameAvg < 18 && r < maxRatio) renderer.setPixelRatio(Math.min(maxRatio, r + .25));
+}
+const TRUNKS_MAX_DIST = 1800;
 function loop(t) {
+  requestAnimationFrame(loop);
   if (state.playing) {
     const y = Math.round(playFrom + ((t - playT0) / 1000) * ((2026 - PLAY_FROM) / PLAY_SECONDS));
     if (y >= 2026) { setYear(2026); stopPlay(); } else if (y !== state.year) setYear(y);
   }
-  stepAnim(t);
-  controls.update();
-  constrainView();
+  if (anim) { stepAnim(t); dirty = true; }
+  if (controls.update()) dirty = true;
+  if (constrainView()) dirty = true;
+  if (!dirty) { lastT = 0; return; }
+  dirty = false;
   const o = orbitOf();
   compassEl.style.transform = `rotate(${o.azim}rad)`;
   const tilt = o.polar > .3 ? '2D' : '3D';
   if (tiltEl.textContent !== tilt) tiltEl.textContent = tilt;
+  if (treeGroup) treeGroup.children[1].visible = o.dist < TRUNKS_MAX_DIST; // trunks are invisible from far away
+  if (lastT) adaptResolution(t); else lastT = t;
   renderer.render(scene, camera);
-  requestAnimationFrame(loop);
 }
 
 // ---------- start ----------
@@ -633,6 +786,9 @@ function loop(t) {
     progress('Construint ' + new Intl.NumberFormat('ca').format(bdata.b.length) + ' edificis…', .7);
     await new Promise((r) => setTimeout(r));
     buildBuildings();
+    progress('Plantant arbres…', .85);
+    await new Promise((r) => setTimeout(r));
+    buildTrees();
     setupUI();
     setupPicking();
     setupNav();
@@ -640,6 +796,7 @@ function loop(t) {
     setGround(state.ground);
     setYear(state.year);
     frameCamera();
+    if (import.meta.env.DEV) window.__app = { renderer, scene, camera };
     progress('Fet', 1);
     requestAnimationFrame(loop);
     setTimeout(() => $('loader').classList.add('done'), 150);

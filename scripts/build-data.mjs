@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import yauzl from 'yauzl';
 import { toUtm, fromUtm } from './utm.mjs';
+import { loadLidar, fitPart, cellsInPolygon, detectTrees } from './lidar.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..');
 const RAW = path.join(ROOT, 'data/raw');
@@ -276,6 +277,7 @@ for (const m of bGml.matchAll(/<bu-ext2d:Building gml:id="ES\.SDGC\.BU\.([^"]+)"
   buildings.push([m[1], use, year, +(g(/<bu-ext2d:numberOfDwellings>(\d+)/) || 0), +(g(/<bu-ext2d:value uom="m2">(\d+)/) || 0), -1]);
 }
 const parts = [];
+const partRings = []; // UTM rings, same order as parts
 let skipped = 0;
 for (const m of pGml.matchAll(/<bu-ext2d:BuildingPart gml:id="ES\.SDGC\.BU\.([^"]+)_part\d+">([\s\S]*?)<\/bu-ext2d:BuildingPart>/g)) {
   const s = m[2];
@@ -296,8 +298,36 @@ for (const m of pGml.matchAll(/<bu-ext2d:BuildingPart gml:id="ES\.SDGC\.BU\.([^"
   const zi = zoneAt(cx, cy), vi = volAt(cx, cy);
   if (zi >= 0 && buildings[b][5] < 0) buildings[b][5] = zonePolys[zi].z;
   parts.push([b, floors, below, dm(ground - base), vi >= 0 ? allowedFloors(volPolys[vi].a.PLANTES) : -1, rings.map(relRing)]);
+  partRings.push(rings);
 }
 log(`  ${buildings.length} buildings, ${parts.length} parts (${skipped} skipped)`);
+
+// ---------- 4b. LiDAR: real roof heights and shapes, trees ----------
+log('LiDAR (ICGC, AMB flight 2022) and infrared orthophoto');
+const lidar = await loadLidar(frame, RAW, log);
+const roofKinds = [0, 0, 0, 0];
+parts.forEach((p, i) => {
+  const fit = fitPart(partRings[i], lidar);
+  if (!fit) { roofKinds[3]++; return; }
+  p[3] = dm(fit.ground - base);
+  const r = fit.roof;
+  if (!r) { roofKinds[3]++; return; }
+  roofKinds[r.t]++;
+  p.push(r.t === 0 ? [0, dm(r.z - base)]
+    : [r.t, dm(r.z - base), Math.round(r.s * 1000), Math.round(r.nx * 1000), Math.round(r.ny * 1000), ...rel(r.px, r.py)]);
+});
+log(`  roofs: ${roofKinds[0]} flat, ${roofKinds[1]} gable, ${roofKinds[2]} shed, ${roofKinds[3]} without LiDAR`);
+// trees: never inside a building (footprints grown by one cell)
+const bmask = new Uint8Array(lidar.g.w * lidar.g.h);
+for (const rings of partRings) for (const i of cellsInPolygon(rings, lidar.g)) {
+  bmask[i] = 1; bmask[i - 1] = 1; bmask[i + 1] = 1; bmask[i - lidar.g.w] = 1; bmask[i + lidar.g.w] = 1;
+}
+const trees = detectTrees(lidar, bmask, log);
+const treeBuf = new Float32Array(trees.length * 5);
+trees.forEach(([x, y, z, h, r], i) => {
+  treeBuf.set([x - frame.E0, y - frame.N0, (Number.isFinite(z) ? z : demAt(x, y)) - base, h, r], i * 5);
+});
+fs.writeFileSync(path.join(OUT, 'trees.bin'), Buffer.from(treeBuf.buffer));
 
 // ---------- 5. OSM context ----------
 log('OSM (Overpass)');
