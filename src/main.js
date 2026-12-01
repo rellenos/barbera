@@ -183,6 +183,7 @@ function buildTerrain() {
   groundTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
   // the ground texture is transparent outside the municipality: alphaTest cuts the terrain along the boundary
   const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ map: groundTex, alphaTest: 0.5 }));
+  terrainMesh = mesh; // the painted canvas: used for the planning view (the other views use tiles)
   mesh.receiveShadow = true;
   scene.add(mesh);
 
@@ -247,7 +248,7 @@ function buildPlinth(terrainGeo) {
       // outward normal: the side that is not inside the municipality
       let nx = dN / len, nn = -dE / len;
       if (inMuni((a.x + b.x) / 2 + nx, (a.y + b.y) / 2 + nn)) { nx = -nx; nn = -nn; }
-      const ta = heightAt(a.x, -a.y) + 0.22, tb = heightAt(b.x, -b.y) + 0.22;
+      const ta = heightAt(a.x, -a.y) + 0.04, tb = heightAt(b.x, -b.y) + 0.04;
       const sa = s, sb = s + len;
       s = sb;
       // bands from the top: edge line, surface colour, strata
@@ -326,9 +327,8 @@ function paintPlinthEdge() {
   const ctx = groundCanvas.getContext('2d', { willReadFrequently: true });
   const f = meta.frame, s = groundCanvas.scale;
   const ox = f.minE - f.E0, oy = f.maxN - f.N0;
-  const classColor = ['', 'road', 'pavement', 'green', 'pitch', 'water'];
   const cols = plinth.samples.map((p) => {
-    if (p.c && state.ground === 'mapa') return new THREE.Color(GROUND_STYLE[classColor[p.c]].color);
+    if (p.c && state.ground !== 'planejament' && meta.tiles) return new THREE.Color(meta.tiles.palette[p.c]);
     const d = ctx.getImageData(Math.round((p.x - ox) * s), Math.round((oy - p.y) * s), 1, 1).data;
     return d[3] ? new THREE.Color(`rgb(${d[0]},${d[1]},${d[2]})`) : new THREE.Color('#8f9a6c');
   });
@@ -562,121 +562,201 @@ function buildBuildings() {
   scene.add(buildingMesh);
 }
 
-// ---------- modelled ground (scripts/ground.mjs): carriageway, pavements, green, pitches, water ----------
-// Meshes sit a few cm above the terrain; pavements are raised and edged by kerbs from the AMB 1:1000 map.
-// All layers lie at the same height and are stacked with a depth offset (layer order): the base covers
-// everything, the others overlap it, so there are no gaps or steps where they meet. Kerbs give the relief.
-const GROUND_Y = 0.08;
-const GROUND_STYLE = {
-  base: { color: '#cfc6b8', layer: 0 },
-  road: { color: '#5d6066', layer: 1 },
-  green: { color: '#86a35c', layer: 2 },
-  pitch: { color: '#5f9a6a', layer: 3 },
-  water: { color: '#58a9cf', layer: 4 },
-};
-GROUND_STYLE.pavement = GROUND_STYLE.base; // class name used for the edge of the plinth
-const DETAIL_MAX_DIST = 2200; // kerbs, crossings and markings are hidden beyond this camera distance
-let detailGroup, groundModel;
-async function loadGroundModel() {
-  const [info, buf] = await Promise.all([
-    fetch(DATA + 'ground.json').then((r) => (r.ok ? r.json() : null)),
-    fetch(DATA + 'ground.bin').then((r) => (r.ok ? r.arrayBuffer() : null)),
-  ]).catch(() => [null, null]);
-  if (!info || !buf) return;
+// ---------- ground tiles (scripts/tiles.mjs) ----------
+// The ground is the relief cut into square tiles, each with its own image: more detail near the camera, like a
+// web map. 'mapa' uses our own tiles (surface classes, crossings, road markings and kerbs, transparent outside
+// the municipality); 'foto' the ICGC orthophoto, cut along the boundary with the alpha of the ground canvas.
+// One image per place: nothing overlaps, so there are no seams or flickering.
+const TILE_SEG = 16; // mesh segments per tile side
+const TILE_LOD = 2.4; // a tile splits when the camera is closer than this many times its size
+const MAX_TILE_LOADS = 8;
+const ORTHO_WMS = 'https://geoserveis.icgc.cat/servei/catalunya/orto-territorial/wms';
+let tileLayer, terrainMesh;
+function setupTiles() {
+  const T = meta.tiles;
+  if (!T) return;
+  const f = meta.frame, W = f.maxE - f.minE, H = f.maxN - f.minN;
+  const x0g = f.minE - f.E0, zNg = -(f.maxN - f.N0);
+  const exists = new Set(T.list);
   const group = new THREE.Group();
-  for (const c of info.classes) {
-    if (!c.ni) continue;
-    const st = GROUND_STYLE[c.name];
-    const src = new Int16Array(buf, c.pos, c.nv * 2), idx = new Uint32Array(buf, c.idx, c.ni);
-    const pos = new Float32Array(c.nv * 3);
-    for (let i = 0; i < c.nv; i++) {
-      const x = src[i * 2] / 10, z = -src[i * 2 + 1] / 10;
-      pos[i * 3] = x; pos[i * 3 + 1] = heightAt(x, z) + GROUND_Y; pos[i * 3 + 2] = z;
+  scene.add(group);
+  const loader = new THREE.TextureLoader();
+  loader.setCrossOrigin('anonymous');
+  const textures = new Map(); // "mode|z/x_y" -> { tex, ok, failed, used }
+  const meshes = new Map(); // "z/x_y" -> mesh
+  const maskTex = groundTex.clone(); // municipality alpha for the orthophoto, read with the second uv set
+  maskTex.channel = 1;
+  let inFlight = 0, pending = [];
+  const key = (z, x, y) => `${z}/${x}_${y}`;
+  const bounds = (z, x, y) => {
+    const S = T.root / 2 ** z, xa = x0g + x * S, za = zNg + y * S;
+    return { xa, xb: xa + S, za, zb: za + S, S };
+  };
+  const url = (mode, z, x, y) => {
+    if (mode === 'foto') {
+      const S = T.root / 2 ** z, e0 = f.minE + x * S, n1 = f.maxN - y * S;
+      return `${ORTHO_WMS}?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=ortofoto_color_vigent&STYLES=&CRS=EPSG:25831`
+        + `&BBOX=${e0},${n1 - S},${e0 + S},${n1}&WIDTH=${T.size}&HEIGHT=${T.size}&FORMAT=image/jpeg`;
+    }
+    return `${import.meta.env.BASE_URL}tiles/${z}/${x}_${y}.png`;
+  };
+  function makeMesh(z, x, y) {
+    const b = bounds(z, x, y), n = TILE_SEG, pos = [], uv = [], uv1 = [], idx = [];
+    for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) {
+      const px = b.xa + (b.S * i) / n, pz = b.za + (b.S * j) / n;
+      pos.push(px, heightAt(px, pz), pz);
+      uv.push(i / n, 1 - j / n);
+      uv1.push((px - x0g) / W, 1 - (pz - zNg) / H);
+    }
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const a = j * (n + 1) + i, c = a + n + 1;
+      idx.push(a, c, a + 1, a + 1, c, c + 1);
+    }
+    // skirts hide the tiny cracks between neighbours of different detail
+    const edge = [];
+    for (let i = 0; i < n; i++) edge.push(i);
+    for (let j = 0; j < n; j++) edge.push(j * (n + 1) + n);
+    for (let i = n; i > 0; i--) edge.push(n * (n + 1) + i);
+    for (let j = n; j > 0; j--) edge.push(j * (n + 1));
+    const base = pos.length / 3;
+    edge.forEach((v) => {
+      pos.push(pos[v * 3], pos[v * 3 + 1] - 1.5, pos[v * 3 + 2]);
+      uv.push(uv[v * 2], uv[v * 2 + 1]);
+      uv1.push(uv1[v * 2], uv1[v * 2 + 1]);
+    });
+    for (let k = 0; k < edge.length; k++) {
+      const a = edge[k], b2 = edge[(k + 1) % edge.length], a2 = base + k, b3 = base + ((k + 1) % edge.length);
+      idx.push(a, b2, a2, b2, b3, a2);
     }
     const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    g.setAttribute('uv1', new THREE.Float32BufferAttribute(uv1, 2));
+    g.setIndex(idx);
     g.computeVertexNormals();
-    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({
-      color: st.color, polygonOffset: true, polygonOffsetFactor: -st.layer, polygonOffsetUnits: -4 * st.layer,
-    }));
-    m.renderOrder = st.layer;
+    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ alphaTest: 0.5, side: THREE.DoubleSide }));
     m.receiveShadow = true;
-    group.add(m);
+    m.userData = { z, x, y, src: null };
+    return m;
   }
-  groundModel = group;
-  group.visible = state.ground === 'mapa';
-  scene.add(group);
-
-  // kerbs: a 25 cm wide granite strip from road level to pavement level along each MTM kerb line
-  detailGroup = new THREE.Group();
-  const kp = [], kn = [];
-  const yRoad = GROUND_Y - 0.02, yTop = GROUND_Y + 0.14, half = 0.1;
-  for (const flat of info.kerbs) {
-    for (let i = 2; i < flat.length; i += 2) {
-      const ax = flat[i - 2] / 10, az = -flat[i - 1] / 10, bx = flat[i] / 10, bz = -flat[i + 1] / 10;
-      const dx = bx - ax, dz = bz - az, len = Math.hypot(dx, dz);
-      if (len < 0.05) continue;
-      const nx = -dz / len * half, nz = dx / len * half;
-      const ha = heightAt(ax, az), hb = heightAt(bx, bz);
-      const A = [ax + nx, az + nz], B = [bx + nx, bz + nz], C = [bx - nx, bz - nz], D = [ax - nx, az - nz];
-      // top
-      kp.push(A[0], ha + yTop, A[1], B[0], hb + yTop, B[1], C[0], hb + yTop, C[1], A[0], ha + yTop, A[1], C[0], hb + yTop, C[1], D[0], ha + yTop, D[1]);
-      for (let k = 0; k < 6; k++) kn.push(0, 1, 0);
-      // both sides
-      for (const [P, Q, s] of [[A, B, 1], [C, D, -1]]) {
-        const hp = s > 0 ? ha : hb, hq = s > 0 ? hb : ha;
-        kp.push(P[0], hp + yRoad, P[1], Q[0], hq + yRoad, Q[1], Q[0], hq + yTop, Q[1], P[0], hp + yRoad, P[1], Q[0], hq + yTop, Q[1], P[0], hp + yTop, P[1]);
-        for (let k = 0; k < 6; k++) kn.push(s * nx / half, 0, s * nz / half);
+  function request(mode, z, x, y, d) {
+    const k = mode + '|' + key(z, x, y);
+    const e = textures.get(k);
+    if (e) { e.used = performance.now(); return; }
+    textures.set(k, { tex: null, ok: false, failed: false, used: performance.now() });
+    pending.push({ k, mode, z, x, y, d });
+  }
+  function pump() {
+    pending.sort((a, b) => a.d - b.d);
+    while (inFlight < MAX_TILE_LOADS && pending.length) {
+      const job = pending.shift();
+      const entry = textures.get(job.k);
+      if (!entry || entry.ok) continue;
+      inFlight++;
+      loader.load(url(job.mode, job.z, job.x, job.y), (tex) => {
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+        entry.tex = tex;
+        entry.ok = true;
+        inFlight--;
+        invalidate();
+        pump();
+      }, undefined, () => {
+        // a failed image (e.g. a busy WMS) can be asked for again a little later
+        entry.failed = true;
+        inFlight--;
+        setTimeout(() => { if (textures.get(job.k) === entry) textures.delete(job.k); invalidate(); }, 8000);
+        pump();
+      });
+    }
+  }
+  function textureFor(mode, z, x, y) {
+    // own texture, or the nearest loaded ancestor's with a uv window
+    for (let zz = z; zz >= 0; zz--) {
+      const k = 2 ** (z - zz), ax = Math.floor(x / k), ay = Math.floor(y / k);
+      const e = textures.get(mode + '|' + key(zz, ax, ay));
+      if (e && e.ok) { e.used = performance.now(); return { e, src: mode + '|' + key(zz, ax, ay), k, rx: x - ax * k, ry: y - ay * k }; }
+    }
+    return null;
+  }
+  const layer = {
+    group,
+    mode: 'mapa',
+    setMode(mode) {
+      if (mode === this.mode) return;
+      this.mode = mode;
+      pending = [];
+      for (const m of meshes.values()) m.userData.src = null;
+      for (const t of T.list) { const [z, rest] = t.split('/'); if (+z <= 1) { const [x, y] = rest.split('_').map(Number); request(mode, +z, x, y, -1); } }
+      invalidate();
+    },
+    update() {
+      if (!group.visible) return;
+      const cam = camera.position, mode = this.mode;
+      const factor = TILE_LOD * (innerHeight / 900) * Math.min(1.5, renderer.getPixelRatio());
+      const leaves = [];
+      const visit = (z, x, y) => {
+        const b = bounds(z, x, y);
+        const cx = Math.max(b.xa, Math.min(b.xb, cam.x)), cz = Math.max(b.za, Math.min(b.zb, cam.z));
+        const d = Math.hypot(cam.x - cx, cam.z - cz, cam.y - heightAt(cx, cz));
+        if (z < T.maxZ && d < b.S * factor) {
+          const kids = [];
+          for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) if (exists.has(key(z + 1, 2 * x + dx, 2 * y + dy))) kids.push([z + 1, 2 * x + dx, 2 * y + dy]);
+          if (kids.length) { for (const k of kids) visit(...k); return; }
+        }
+        leaves.push({ z, x, y, d });
+      };
+      for (const t of T.list) if (t.startsWith('0/')) { const [x, y] = t.slice(2).split('_').map(Number); visit(0, x, y); }
+      const keep = new Set();
+      for (const { z, x, y, d } of leaves) {
+        const k = key(z, x, y);
+        keep.add(k);
+        let m = meshes.get(k);
+        if (!m) { m = makeMesh(z, x, y); meshes.set(k, m); }
+        if (!m.parent) group.add(m);
+        request(mode, z, x, y, d);
+        const t = textureFor(mode, z, x, y);
+        if (!t) { m.visible = false; continue; }
+        m.visible = true;
+        const src = t.src + '@' + t.k + ':' + t.rx + ',' + t.ry;
+        if (m.userData.src !== src) {
+          const old = m.material.map;
+          let tex = t.e.tex;
+          if (t.k > 1) { // a window of the ancestor's image (the clone shares the uploaded image)
+            tex = t.e.tex.clone();
+            tex.repeat.set(1 / t.k, 1 / t.k);
+            tex.offset.set(t.rx / t.k, 1 - (t.ry + 1) / t.k);
+            tex.userData.window = true;
+          }
+          if (old && old !== tex && old.userData.window) old.dispose();
+          m.material.map = tex;
+          m.material.alphaMap = mode === 'foto' ? maskTex : null;
+          m.material.needsUpdate = true;
+          m.userData.src = src;
+        }
       }
-    }
-  }
-  const kg = new THREE.BufferGeometry();
-  kg.setAttribute('position', new THREE.Float32BufferAttribute(kp, 3));
-  kg.setAttribute('normal', new THREE.Float32BufferAttribute(kn, 3));
-  const kerbMesh = new THREE.Mesh(kg, new THREE.MeshLambertMaterial({ color: '#e2ddd3', side: THREE.DoubleSide }));
-  kerbMesh.receiveShadow = true;
-  detailGroup.add(kerbMesh);
-
-  // white paint: zebra crossings (bars every metre between the two MTM lines) and road markings
-  const wp = [];
-  const yPaint = GROUND_Y + 0.03;
-  const quad = (p) => { // p: 4 [x, z]
-    const h = p.map(([x, z]) => heightAt(x, z) + yPaint);
-    wp.push(p[0][0], h[0], p[0][1], p[1][0], h[1], p[1][1], p[2][0], h[2], p[2][1], p[0][0], h[0], p[0][1], p[2][0], h[2], p[2][1], p[3][0], h[3], p[3][1]);
+      for (const [k, m] of meshes) if (!keep.has(k) && m.parent) group.remove(m);
+      // forget meshes and images not used for a while
+      if (meshes.size > 900) {
+        for (const [k, m] of meshes) {
+          if (keep.has(k)) continue;
+          m.geometry.dispose();
+          if (m.material.map?.userData.window) m.material.map.dispose();
+          m.material.dispose();
+          meshes.delete(k);
+        }
+      }
+      if (textures.size > 500) {
+        const now = performance.now();
+        for (const [k, e] of textures) if (e.ok && now - e.used > 30000) { e.tex.dispose(); textures.delete(k); }
+      }
+      pump();
+    },
   };
-  for (const q of info.crossings) {
-    const P = [0, 1, 2, 3].map((k) => [q[k * 2] / 10, -q[k * 2 + 1] / 10]);
-    const [a, b, c, d] = P; // a->b first line, d->c second line, same direction
-    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-    const L = (p, r, t) => [p[0] + (r[0] - p[0]) * t, p[1] + (r[1] - p[1]) * t];
-    for (let s = 0.25; s + 0.5 <= len; s += 1) {
-      const t0 = s / len, t1 = (s + 0.5) / len;
-      quad([L(a, b, t0), L(a, b, t1), L(d, c, t1), L(d, c, t0)]);
-    }
-  }
-  for (const flat of info.paint) {
-    for (let i = 2; i < flat.length; i += 2) {
-      const ax = flat[i - 2] / 10, az = -flat[i - 1] / 10, bx = flat[i] / 10, bz = -flat[i + 1] / 10;
-      const dx = bx - ax, dz = bz - az, len = Math.hypot(dx, dz);
-      if (len < 0.05) continue;
-      const nx = -dz / len * 0.08, nz = dx / len * 0.08;
-      quad([[ax + nx, az + nz], [bx + nx, bz + nz], [bx - nx, bz - nz], [ax - nx, az - nz]]);
-    }
-  }
-  const pg = new THREE.BufferGeometry();
-  pg.setAttribute('position', new THREE.Float32BufferAttribute(wp, 3));
-  pg.setAttribute('normal', new THREE.Float32BufferAttribute(new Float32Array(wp.length).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
-  // the ground layers are pulled towards the camera with polygon offsets; the paint must win over all of them
-  // at any viewing angle, so it gets a larger offset on top of its 3 cm lift
-  const paintMesh = new THREE.Mesh(pg, new THREE.MeshLambertMaterial({
-    color: '#f1efe9', side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -8, polygonOffsetUnits: -32,
-  }));
-  paintMesh.renderOrder = 8;
-  paintMesh.receiveShadow = true;
-  detailGroup.add(paintMesh);
-  scene.add(detailGroup);
-  invalidate(true);
+  // the coarse levels first, so there is always something to show
+  for (const t of T.list) { const [z, rest] = t.split('/'); if (+z <= 2) { const [x, y] = rest.split('_').map(Number); request('mapa', +z, x, y, -1); } }
+  pump();
+  tileLayer = layer;
 }
 
 // ---------- trees (LiDAR canopy + infrared orthophoto, see scripts/lidar.mjs) ----------
@@ -854,8 +934,9 @@ function setMode(m) {
 function setGround(g) {
   state.ground = g;
   setSeg('ground', 'ground', g);
-  // the zoning is painted on the terrain texture: hide the modelled ground to show it
-  if (groundModel) groundModel.visible = g === 'mapa';
+  // the zoning is painted on the canvas of the single terrain mesh; the map and the photo are tiles
+  if (terrainMesh) terrainMesh.visible = g === 'planejament';
+  if (tileLayer) { tileLayer.group.visible = g !== 'planejament'; if (g !== 'planejament') tileLayer.setMode(g); }
   drawGround();
   writeHash();
 }
@@ -875,7 +956,7 @@ function writeHash() {
 function readHash() {
   const [m, g] = location.hash.slice(1).split('/');
   if (MODES[m]) state.mode = m;
-  if (g === 'planejament') state.ground = g;
+  if (g === 'planejament' || g === 'foto') state.ground = g;
 }
 function setupUI() {
   $('mode').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setMode(b.dataset.mode); });
@@ -1064,9 +1145,9 @@ function loop(t) {
   const tilt = o.polar > .3 ? '2D' : '3D';
   if (tiltEl.textContent !== tilt) tiltEl.textContent = tilt;
   if (treeGroup) treeGroup.children[1].visible = o.dist < TRUNKS_MAX_DIST; // trunks are invisible from far away
-  if (detailGroup) detailGroup.visible = o.dist < DETAIL_MAX_DIST && state.ground === 'mapa';
   fitShadow(o.dist);
   if (lastT) adaptResolution(t); else lastT = t;
+  if (tileLayer) tileLayer.update();
   renderer.render(scene, camera);
 }
 
@@ -1088,6 +1169,7 @@ function loop(t) {
     progress('Plantant arbres…', .85);
     await new Promise((r) => setTimeout(r));
     buildTrees();
+    setupTiles();
     setupUI();
     setupPicking();
     setupNav();
@@ -1095,12 +1177,11 @@ function loop(t) {
     setGround(state.ground);
     setYear(state.year);
     frameCamera();
-    if (import.meta.env.DEV) window.__app = { renderer, scene, camera, controls, meta: () => meta };
+    if (import.meta.env.DEV) window.__app = { renderer, scene, camera, controls, meta: () => meta, tiles: () => tileLayer, setGround };
     progress('Fet', 1);
     requestAnimationFrame(loop);
     setTimeout(() => $('loader').classList.add('done'), 150);
     // the detailed ground arrives after the first view is on screen
-    loadGroundModel().catch((e) => console.warn('ground model', e));
   } catch (e) {
     console.error(e);
     progress('No s\'han pogut carregar les dades: ' + e.message, 0);

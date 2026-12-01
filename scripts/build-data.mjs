@@ -12,7 +12,8 @@ import yauzl from 'yauzl';
 import { toUtm, fromUtm } from './utm.mjs';
 import { loadLidar, fitPart, cellsInPolygon, detectTrees } from './lidar.mjs';
 import { fetchMtmLayer, MTM_LAYERS } from './mtm.mjs';
-import { buildGround, pairCrossings, isClosed, CLASSES } from './ground.mjs';
+import { buildGround, pairCrossings, isClosed } from './ground.mjs';
+import { renderTiles } from './tiles.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..');
 const RAW = path.join(ROOT, 'data/raw');
@@ -472,7 +473,7 @@ const lowVeg = (x, y) => {
   return lidar.ndvi[i] >= vegNdvi && hgt < 1.5;
 };
 const roadLines = mtm.roads;
-const { meshes: ground, classAt, kerbs: groundKerbs } = buildGround(frame, {
+const { grid: surfGrid, surface, surfaceAt } = buildGround(frame, {
   municipality: boundaryUtm.map((poly) => poly.map((r) => { const o = []; for (let i = 0; i < r.length; i += 2) o.push([r[i], r[i + 1]]); return o; })),
   blocks: mtmPolys(mtm.builtPolys, /^U_ILLA/),
   parcels,
@@ -485,16 +486,18 @@ const { meshes: ground, classAt, kerbs: groundKerbs } = buildGround(frame, {
     ...mtmLines(roadLines, /^E_EIX_AUTOPISTA_AUTOVIA$/).map((line) => ({ line, half: 5 })),
   ],
   pools: mtmLines(mtm.water, /^H_PISCINA_MARGE_INTERIOR$/).filter(isClosed),
-  osmAreas: osmOut.filter((o) => o.r && ['pitch', 'water', 'park', 'grass'].includes(o.k)).map((o) => ({ k: o.k, rings: o.r.map(fromRel) })),
+  osmAreas: osmOut.filter((o) => o.r).map((o) => ({ k: o.k, rings: o.r.map(fromRel) })),
+  osmLines: osmOut.filter((o) => o.l).map((o) => ({ k: o.k, t: o.t, line: fromRel(o.l) })),
 }, lowVeg, log);
-// lines: kerbs, road markings, crossings (dm relative to the origin), only inside the municipality
+// road markings and crossings (UTM), only inside the municipality; painted into the tiles
 const inside = (line) => line.every(([x, y]) => inMuni(x, y));
-const relLine = (line) => line.flatMap(([x, y]) => rel(x, y));
-// kerbs from the outline of the carriageway (the MTM kerb lines are only used as barriers for the classification)
-const kerbs = groundKerbs.filter(inside).map(relLine);
-const paint = mtmLines(roadLines, /^C_LINIA_PINTURA$/).filter(inside).map(relLine);
-const crossings = pairCrossings(mtmLines(roadLines, /^C_PAS_VIANANTS$/).filter(inside)).map((q) => q.flatMap(([x, y]) => rel(x, y)));
-log(`  ${kerbs.length} kerb lines, ${paint.length} road markings, ${crossings.length} crossings`);
+const paint = mtmLines(roadLines, /^C_LINIA_PINTURA$/).filter(inside);
+const crossings = pairCrossings(mtmLines(roadLines, /^C_PAS_VIANANTS$/).filter(inside));
+log(`  ${paint.length} road markings, ${crossings.length} crossings`);
+log('Ground tiles');
+fs.rmSync(path.join(OUT, 'ground.bin'), { force: true });
+fs.rmSync(path.join(OUT, 'ground.json'), { force: true });
+const tiles = renderTiles(frame, surfGrid, surface, { crossings, paint }, path.join(ROOT, 'public/tiles'), log);
 // edge of the model: the boundary every 4 m, with the ground class just inside (for the top of the plinth)
 const edge = boundaryUtm.flatMap((poly) => poly.map((flat) => {
   const pts = [], cl = [];
@@ -508,26 +511,11 @@ const edge = boundaryUtm.flatMap((poly) => poly.map((flat) => {
       // whichever side is inside the municipality
       const side = inMuni(x + nx * 1.5, y + ny * 1.5) ? 1 : -1;
       pts.push(...rel(x, y));
-      cl.push(classAt(x + side * nx * 1.2, y + side * ny * 1.2));
+      cl.push(surfaceAt(x + side * nx * 1.2, y + side * ny * 1.2));
     }
   }
   return { p: pts, c: cl };
 }));
-{
-  // ground.bin: per class Int16 x,y (dm) then Uint32 indices; groundLines.json for the lines
-  const parts = [], dir = [];
-  let off = 0;
-  ground.forEach((o, k) => {
-    const pos = Int16Array.from(o.pos), pad = (4 - (pos.byteLength % 4)) % 4;
-    const idx = Uint32Array.from(o.idx);
-    dir.push({ name: CLASSES[k], pos: off, nv: pos.length / 2, idx: off + pos.byteLength + pad, ni: idx.length });
-    parts.push(Buffer.from(pos.buffer), Buffer.alloc(pad), Buffer.from(idx.buffer));
-    off += pos.byteLength + pad + idx.byteLength;
-  });
-  fs.writeFileSync(path.join(OUT, 'ground.bin'), Buffer.concat(parts));
-  fs.writeFileSync(path.join(OUT, 'ground.json'), JSON.stringify({ classes: dir, kerbs, paint, crossings }));
-  log('  ground:', dir.map((d) => `${d.name} ${d.ni / 3} tris`).join(', '));
-}
 
 // ---------- 6. write ----------
 const meta = {
@@ -537,6 +525,7 @@ const meta = {
   terrain: { nx: mx, ny: my, cell: MESH_CELL, base, minH, maxH },
   boundary: boundaryUtm.map((poly) => poly.map(relRing)),
   edge,
+  tiles,
   uses: ['Residencial', 'Agrari', 'Industrial', 'Oficines', 'Comercial', 'Serveis públics'],
   zones: zoneKeys,
   sources: ['ICGC', 'Catastro', 'AMB', 'OpenStreetMap'],

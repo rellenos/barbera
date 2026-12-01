@@ -5,7 +5,8 @@ Barberà del Vallès en 3D, construïda amb dades obertes. Eina no oficial.
 - **Edificis**: Cadastre (INSPIRE Buildings): planta, nombre de plantes, ús, any de construcció, habitatges i superfície.
 - **Alçades i cobertes**: ICGC, models de superfícies i del terreny del vol LiDAR de l'AMB 2022 (25 cm, GeoTIFF optimitzat per al núvol). Es llegeix la vista general d'1 m només de la zona amb peticions per rangs (`geotiff`). Per a cada part d'edifici s'ajusta una coberta plana, a dues aigües o a una vessant; on no hi ha dades (parts petites o edificis posteriors al 2022) l'alçada s'estima per les plantes.
 - **Arbres**: vegetació de més de 2,5 m (LiDAR menys terreny) amb NDVI > 0,12 a l'ortofoto infraroja de l'ICGC (WMS, 2022), fora dels edificis. Cada màxim local és un arbre i la capçada surt de les cel·les més properes.
-- **Terra modelat**: AMB, Mapa Topogràfic Metropolità 1:1000 (vol 2023), llegit del servei de mapes públic amb consultes REST (vectors amb Z), i parcel·les del Cadastre. A una graella de 0,5 m: espai privat = illes i parcel·les; la calçada s'omple des dels eixos de carrer i la vorera des de les illes alhora, sense travessar les línies de vorada; el verd surt de la vegetació baixa (LiDAR + NDVI) i d'OSM. Cada classe es vectoritza per teselles de 40 m i es triangula. Vorades, passos de vianants (parelles de línies del MTM) i pintura viària van a part.
+- **Terra**: AMB, Mapa Topogràfic Metropolità 1:1000 (vol 2023), llegit del servei de mapes públic amb consultes REST (vectors amb Z), i parcel·les del Cadastre. A una graella de 0,5 m: espai privat = illes i parcel·les; la calçada s'omple des dels eixos de carrer i la vorera des de les illes alhora, sense travessar les línies de vorada; el verd surt de la vegetació baixa (LiDAR + NDVI) i d'OSM; al camp, usos del sòl, camins, tren i rius d'OSM. D'aquest ràster únic surt una piràmide de tessel·les PNG indexades de 512 px (fins a 0,25 m/píxel, `public/tiles/<z>/<x>_<y>.png`) amb els passos de vianants, la pintura viària i les vorades pintats. El visor talla el relleu en tessel·les amb nivells de detall segons la distància.
+- **Foto**: ortofoto de l'ICGC (WMS `ortofoto_color_vigent`) demanada per tessel·les directament des del navegador.
 - **Relleu**: ICGC, model d'elevacions del terreny de 5 m (WCS).
 - **Planejament**: AMB, planejament urbanístic refós (qualificació i volumetria). Sense valor normatiu.
 - **Carrers, verd, aigua i tren**: © OpenStreetMap (Overpass).
@@ -24,7 +25,7 @@ Les descàrregues cobreixen el terme més 500 m (memòria cau a `data/raw`); l'e
 ## Modes
 
 - Color dels edificis per **ús**, **antiguitat**, **plantes** o **potencial** (plantes permeses pel planejament menys les construïdes).
-- Terra com a **mapa** o amb la **qualificació urbanística** de l'AMB.
+- Terra com a **mapa** (tessel·les pròpies), **foto** (ortofoto de l'ICGC) o amb la **qualificació urbanística** de l'AMB.
 - **Línia de temps**: els edificis apareixen segons l'any de construcció.
 - Clic en un edifici: fitxa amb dades del Cadastre, foto de façana i zona urbanística.
 

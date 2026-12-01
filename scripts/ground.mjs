@@ -1,29 +1,37 @@
-// Modelled ground: carriageway, pavements, green areas, sports pitches and pools as flat meshes,
-// plus kerbs, pedestrian crossings and road markings.
+// Ground surface of the municipality on a 0.5 m grid, rendered later into image tiles (scripts/tiles.mjs).
 //
-// Classification on a 0.5 m grid:
+// Classification:
 //   private   = AMB urban blocks (U_ILLA_URBANA) and Catastro parcels
 //   public    = everything else inside the municipality
 //   kerbs     = MTM kerb / pavement-edge / road-edge lines, drawn as barriers
-//   road      = flood fill of public cells from the road axes (E_EIX_*), never crossing a barrier;
-//               where a road axis runs inside a parcel (rural roads), a band around the axis
-//   pavement  = public cells that are not road, near blocks or buildings
-//   green     = low vegetation (LiDAR height < 1.5 m, NDVI > 0.2) and OSM parks/grass, outside roads
+//   road      = flood fill of public cells from the road axes (E_EIX_*) at the same time as pavement from the
+//               blocks, never crossing a barrier; rural roads inside parcels: a band around the axis
+//   pavement  = the rest of the public space in town
+//   green     = low vegetation in town (LiDAR height < 1.5 m, NDVI > 0.2) and OSM parks/grass
 //   pitch     = OSM sports pitches;  water = MTM pool rims (closed) and OSM water
-// Each class is traced into polygons per 40 m tile (marching squares), simplified and triangulated.
-import { contours } from 'd3-contour';
-import earcut from 'earcut';
+// The surface raster combines these with yards (blocks and buildings) and, in the countryside, OSM land use,
+// tracks, rail and rivers. One raster, one colour per cell: nothing can overlap or leave gaps.
 
 export const RES = 0.5;
-export const TILE = 40; // m
-const CLASS_NAMES = ['road', 'pavement', 'green', 'pitch', 'water']; // internal class ids 1..5
-// Output layers, drawn bottom to top at the same height: a continuous base (pavement colour) under everything
-// public or modelled, then road, green, pitch and water on top. Overlapping layers instead of separately traced
-// classes means there can be no gaps or slivers where they meet.
-export const CLASSES = ['base', 'road', 'green', 'pitch', 'water'];
-const LAYER_TEST = [(v) => v !== 0, (v) => v === 1, (v) => v === 3, (v) => v === 4, (v) => v === 5];
+const CLASS_NAMES = ['road', 'pavement', 'green', 'pitch', 'water'];
 const ROAD = 1, PAVE = 2, GREEN = 3, PITCH = 4, WATER = 5;
 const PRIVATE = 1 << 0, BARRIER = 1 << 1, BUILDING = 1 << 2, SEED = 1 << 3, OUT = 1 << 4, BLOCK = 1 << 5;
+
+// surface codes (0 = outside the municipality, transparent) and their colours
+export const SURFACE = {
+  road: 1, pavement: 2, green: 3, pitch: 4, water: 5, yard: 6,
+  farm: 7, wood: 8, grass: 9, park: 10, cemetery: 11, railarea: 12, parking: 13, ground: 14,
+  path: 15, rail: 16, river: 17, plaza: 18, platform: 19,
+  paint: 20, kerb: 21, kerbShadow: 22,
+};
+export const PALETTE = [
+  '#000000', '#5d6066', '#cfc6b8', '#86a35c', '#5f9a6a', '#58a9cf', '#dad3c7',
+  '#e4ddc0', '#9fbe84', '#cfdfb3', '#b9d79a', '#cbd6bd', '#d8d1c5', '#cbc5bb', '#e7e1d4',
+  '#d6c8b0', '#7d7872', '#8fc0dc', '#ddd6ca', '#cfc8bc',
+  '#f2f0ea', '#e8e3da', '#41444a',
+];
+const AREA_ORDER = ['farm', 'grass', 'wood', 'park', 'cemetery', 'railarea', 'parking', 'plaza', 'platform', 'water'];
+const ROAD_HALF = { hw1: 10, hw2: 6.5, hw3: 4.25, hw4: 2.5, hwp: 3.5 };
 
 function makeGrid(frame) {
   const w = Math.round((frame.maxE - frame.minE) / RES), h = Math.round((frame.maxN - frame.minN) / RES);
@@ -126,60 +134,6 @@ function distanceTo(g, src, cap) {
     d[i] = v;
   }
   return d; // units: half cells (2 per cell)
-}
-
-// Sutherland–Hodgman: clip a ring (open, [x, y]) to an axis-aligned rectangle
-function clipRect(ring, x0, y0, x1, y1) {
-  let pts = ring;
-  const edges = [[(p) => p[0] >= x0, (a, b) => [x0, a[1] + ((b[1] - a[1]) * (x0 - a[0])) / (b[0] - a[0])]],
-    [(p) => p[0] <= x1, (a, b) => [x1, a[1] + ((b[1] - a[1]) * (x1 - a[0])) / (b[0] - a[0])]],
-    [(p) => p[1] >= y0, (a, b) => [a[0] + ((b[0] - a[0]) * (y0 - a[1])) / (b[1] - a[1]), y0]],
-    [(p) => p[1] <= y1, (a, b) => [a[0] + ((b[0] - a[0]) * (y1 - a[1])) / (b[1] - a[1]), y1]]];
-  for (const [inside, cut] of edges) {
-    if (!pts.length) break;
-    const outPts = [];
-    for (let i = 0; i < pts.length; i++) {
-      const a = pts[(i + pts.length - 1) % pts.length], b = pts[i];
-      if (inside(b)) { if (!inside(a)) outPts.push(cut(a, b)); outPts.push(b); } else if (inside(a)) outPts.push(cut(a, b));
-    }
-    pts = outPts;
-  }
-  return pts;
-}
-// Douglas–Peucker on an open ring (closing edge implied); points where keep(p) is true always stay
-function simplifyOpen(ring, tol, keepFn) {
-  if (ring.length < 4) return ring;
-  const closed = ring.concat([ring[0]]);
-  const keep = new Uint8Array(closed.length);
-  closed.forEach((p, i) => { if (keepFn(p)) keep[i] = 1; });
-  return simplify(closed, tol, keep).slice(0, -1);
-}
-// Douglas–Peucker on a closed ring of [x, y]
-function simplify(ring, tol, keep = new Uint8Array(ring.length)) {
-  if (ring.length < 5) return ring;
-  // a closed ring starts and ends at the same point: also anchor the point farthest from it
-  let far = 0, fd = -1;
-  for (let i = 1; i < ring.length - 1; i++) {
-    const d = (ring[i][0] - ring[0][0]) ** 2 + (ring[i][1] - ring[0][1]) ** 2;
-    if (d > fd) { fd = d; far = i; }
-  }
-  keep[0] = keep[far] = keep[ring.length - 1] = 1;
-  // simplify between consecutive kept points (pre-kept ones too)
-  const anchors = [];
-  keep.forEach((k, i) => { if (k) anchors.push(i); });
-  const stack = anchors.slice(1).map((b, i) => [anchors[i], b]);
-  while (stack.length) {
-    const [a, b] = stack.pop();
-    const [ax, ay] = ring[a], [bx, by] = ring[b];
-    const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1e-9;
-    let best = -1, bd = tol;
-    for (let i = a + 1; i < b; i++) {
-      const d = Math.abs((ring[i][0] - ax) * dy - (ring[i][1] - ay) * dx) / len;
-      if (d > bd) { bd = d; best = i; }
-    }
-    if (best >= 0) { keep[best] = 1; stack.push([a, best], [best, b]); }
-  }
-  return ring.filter((_, i) => keep[i]);
 }
 
 // debug: GROUND_PNG=x,y,size writes data/raw/ground-debug.png (classes, blocks, kerbs) around a UTM point
@@ -287,6 +241,7 @@ export function buildGround(frame, src, veg, log) {
     }
   }
   for (const a of src.osmAreas) {
+    if (!['pitch', 'water', 'park', 'grass'].includes(a.k)) continue;
     const k = a.k === 'pitch' ? PITCH : a.k === 'water' ? WATER : GREEN;
     fillPolygon(g, a.rings, (i) => { if (cls[i] !== ROAD && !(flags[i] & (BUILDING | OUT))) cls[i] = k; });
   }
@@ -297,90 +252,29 @@ export function buildGround(frame, src, veg, log) {
   for (let i = 0; i < w * h; i++) if (cls[i]) stats[CLASS_NAMES[cls[i] - 1]] = (stats[CLASS_NAMES[cls[i] - 1]] || 0) + 1;
   log('  ground cells (ha):', Object.fromEntries(Object.entries(stats).map(([k, v]) => [k, +(v * RES * RES / 1e4).toFixed(1)])));
 
-  // Trace each layer per 40 m tile and triangulate; coordinates in dm relative to the scene origin.
-  // The contour runs on the 3x3 mean of the layer mask (smooth lines instead of 0.5 m steps, no specks or
-  // pinholes). Each tile looks one cell into its neighbours and is then clipped exactly to its square, so the
-  // lines on both sides of a tile edge are the same and meet without seams.
-  const n = Math.round(TILE / RES), N = n + 2;
-  const out = CLASSES.map(() => ({ pos: [], idx: [] }));
-  const contour = contours().size([N, N]).thresholds([0.5]);
-  const vals = new Float64Array(N * N);
-  const win = new Uint8Array((N + 2) * (N + 2));
-  const at = (r, c) => (r < 0 || c < 0 || r >= h || c >= w ? 0 : cls[r * w + c]);
-  const onEdge = (p) => Math.abs(p[0] - 1) < 1e-6 || Math.abs(p[0] - (n + 1)) < 1e-6 || Math.abs(p[1] - 1) < 1e-6 || Math.abs(p[1] - (n + 1)) < 1e-6;
-  // Kerbs follow the outline of the carriageway wherever pavement, green or a pitch lies on the other side
-  // (so they always sit exactly on the edge of the asphalt). Segments along a tile border are not edges.
-  const kerbs = [];
-  const sameBorder = (a, b) => [0, 1].some((k) => [1, n + 1].some((v) => Math.abs(a[k] - v) < 1e-6 && Math.abs(b[k] - v) < 1e-6));
-  const classAtM = (x, y) => { const c = Math.floor(colOf(g, x)), r = Math.floor(rowOf(g, y)); return c < 0 || r < 0 || c >= w || r >= h ? 0 : cls[r * w + c]; };
-  const isKerb = (a, b) => {
-    const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
-    if (len < 1e-6) return false;
-    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, nx = -dy / len * 0.8, ny = dx / len * 0.8;
-    const c1 = classAtM(mx + nx, my + ny), c2 = classAtM(mx - nx, my - ny);
-    const side = (c) => c === PAVE || c === GREEN || c === PITCH;
-    return (c1 === ROAD && side(c2)) || (c2 === ROAD && side(c1));
-  };
-  function kerbRuns(ptsM, ptsG, outRuns) {
-    const m = ptsM.length;
-    const keep = ptsM.map((p, i) => !sameBorder(ptsG[i], ptsG[(i + 1) % m]) && isKerb(p, ptsM[(i + 1) % m]));
-    if (!keep.some(Boolean)) return;
-    // start after a gap so runs that wrap around the ring stay in one piece
-    let start = keep.findIndex((k) => !k);
-    if (start < 0) { outRuns.push([...ptsM, ptsM[0]]); return; }
-    let run = null;
-    for (let k = 1; k <= m; k++) {
-      const i = (start + k) % m;
-      if (keep[i]) { run ||= [ptsM[i]]; run.push(ptsM[(i + 1) % m]); } else if (run) { outRuns.push(run); run = null; }
-    }
-    if (run) outRuns.push(run);
+  // ---------- surface raster ----------
+  const surface = new Uint8Array(w * h);
+  // countryside: OSM land use, in priority order (later wins), then tracks, rail and rivers
+  const rural = new Uint8Array(w * h);
+  for (const kind of AREA_ORDER) {
+    for (const a of src.osmAreas) if (a.k === kind) fillPolygon(g, a.rings, (i) => { rural[i] = SURFACE[kind]; });
   }
-  for (let tr = 0; tr * n < h; tr++) for (let tc = 0; tc * n < w; tc++) {
-    // window of classes: tile plus two cells around (one for the overlap, one for the blur)
-    const r0 = tr * n - 2, c0 = tc * n - 2;
-    let anyCls = false;
-    for (let y = 0; y < N + 2; y++) for (let x = 0; x < N + 2; x++) { const v = at(r0 + y, c0 + x); win[y * (N + 2) + x] = v; if (v) anyCls = true; }
-    if (!anyCls) continue;
-    CLASSES.forEach((name, li) => {
-      const test = LAYER_TEST[li];
-      let any = false;
-      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-        let sum = 0;
-        for (let dy = 0; dy < 3; dy++) for (let dx = 0; dx < 3; dx++) if (test(win[(y + dy) * (N + 2) + x + dx])) sum++;
-        vals[y * N + x] = sum / 9;
-        if (sum >= 5 && x >= 1 && y >= 1 && x <= n && y <= n) any = true;
-      }
-      if (!any) return;
-      const [mp] = contour(vals);
-      const o = out[li];
-      for (const poly of mp.coordinates) {
-        const rings = [];
-        for (const ring of poly) {
-          let r = clipRect(ring.slice(0, -1), 1, 1, n + 1, n + 1);
-          if (r.length < 3) continue;
-          r = simplifyOpen(r, 0.12 / RES, onEdge);
-          if (r.length >= 3) rings.push(r);
-        }
-        if (!rings.length) continue;
-        const toM = ([gx, gy]) => [frame.minE + (c0 + 1 + gx) * RES, frame.maxN - (r0 + 1 + gy) * RES];
-        if (name === 'road') for (const r of rings) kerbRuns(r.map(toM), r, kerbs);
-        const flat = [], holes = [];
-        for (const r of rings) {
-          if (flat.length) holes.push(flat.length / 2);
-          for (const p of r) flat.push(...toM(p));
-        }
-        const tri = earcut(flat, holes);
-        const base = o.pos.length / 2;
-        for (let i = 0; i < flat.length; i += 2) o.pos.push(Math.round((flat[i] - frame.E0) * 10), Math.round((flat[i + 1] - frame.N0) * 10));
-        for (const t of tri) o.idx.push(base + t);
-      }
-    });
+  const lineCode = { path: SURFACE.path, rail: SURFACE.rail, river: SURFACE.river };
+  for (const l of src.osmLines) {
+    const half = l.k === 'path' ? 0.75 : l.k === 'rail' ? 1.6 : l.k === 'river' ? 3.5 : ROAD_HALF[l.k];
+    if (!half || l.t) continue;
+    const code = lineCode[l.k] || SURFACE.road;
+    drawLine(g, l.line, (i) => { rural[i] = code; }, Math.max(0, Math.round(half / RES) - 1));
   }
-  // class of the cell under a point (0 = none), for colouring the edge of the plinth
-  const classAt = (x, y) => {
-    const c = Math.floor(colOf(g, x)), r = Math.floor(rowOf(g, y));
-    return c < 0 || r < 0 || c >= w || r >= h ? 0 : cls[r * w + c];
-  };
-  log(`  ${kerbs.length} kerb runs along the carriageway`);
-  return { meshes: out, classAt, kerbs };
+  for (let i = 0; i < w * h; i++) {
+    if (flags[i] & OUT) continue;
+    if (cls[i]) surface[i] = cls[i];
+    else if (flags[i] & (BUILDING | BLOCK)) surface[i] = SURFACE.yard;
+    else surface[i] = rural[i] || SURFACE.ground;
+  }
+  // class of the cell under a point (0 = none / surface code), for colouring the edge of the plinth
+  const index = (x, y) => { const c = Math.floor(colOf(g, x)), r = Math.floor(rowOf(g, y)); return c < 0 || r < 0 || c >= w || r >= h ? -1 : r * w + c; };
+  const classAt = (x, y) => { const i = index(x, y); return i < 0 ? 0 : cls[i]; };
+  const surfaceAt = (x, y) => { const i = index(x, y); return i < 0 ? 0 : surface[i]; };
+  return { grid: { w, h, minE: g.minE, maxN: g.maxN, res: RES }, surface, classAt, surfaceAt };
 }
