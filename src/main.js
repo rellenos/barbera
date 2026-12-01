@@ -37,6 +37,7 @@ const POTENTIAL = [
   { test: (d) => d >= 3, c: '#2f8f4e', l: '3 o més' },
 ];
 const MODES = {
+  real: { hint: 'Aspecte aproximat: façanes de colors clars amb finestres, teulada de teula als terrats inclinats, terrats plans de rajola i coberta metàl·lica a la indústria. Colors inventats, no són dades.' },
   us: { hint: 'Ús principal segons el Cadastre.' },
   any: { hint: 'Any de construcció segons el Cadastre.' },
   alcada: { hint: 'Plantes sobre rasant de cada part de l\'edifici.' },
@@ -54,7 +55,7 @@ const ROAD_W = { hw1: 20, hw2: 13, hw3: 8.5, hw4: 5, hwp: 7 };
 
 // ---------- state ----------
 const state = {
-  mode: 'us', ground: 'mapa', year: 2026, playing: false, selected: -1, trees: true,
+  mode: 'real', ground: 'mapa', year: 2026, playing: false, selected: -1, trees: true,
 };
 let meta, terrain, bdata, zones = [], osm = [], treeData = new Float32Array(0), treeGroup;
 let renderer, scene, camera, controls, sun, groundTex, groundCanvas, buildingMesh, buildingMat;
@@ -497,9 +498,69 @@ function clipHalf(ring, d, side) {
   return out;
 }
 
+// Realistic look (mode 'real'): the vertex colour is the material colour; the shader adds windows on facades,
+// clay tiles on pitched roofs, tiled flat roofs and corrugated metal on industrial buildings, in world space,
+// fading with the pixel footprint so far away it is plain colour.
+const BUILDING_GLSL = /* glsl */ `
+float bHash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+vec3 buildingDetail(vec3 base) {
+  vec3 P = vWorldB, N = normalize(vNrmB);
+  float fw = length(fwidth(P));
+  int use = int(vUse + 0.5);
+  bool metal = use == 2 || use == 1;
+  if (abs(N.y) < 0.5) { // wall
+    float k = 1.0 - smoothstep(0.1, 0.45, fw);
+    vec2 t = normalize(vec2(-N.z, N.x));
+    float u = dot(P.xz, t), hgt = P.y - (vBaseB + 2.0);
+    if (metal) { // panels
+      float ln = 1.0 - smoothstep(0.0, 0.04 + fw, abs(fract(u / 1.1) - 0.5) * 1.1 - 0.5);
+      return base * (1.0 - 0.10 * ln * k);
+    }
+    float fy = fract(hgt / 3.0), fx = fract(u / 3.1 + vSeed);
+    float aa = fw * 0.6;
+    float win = smoothstep(0.30 - aa, 0.30 + aa, fx) * (1.0 - smoothstep(0.72 - aa, 0.72 + aa, fx))
+      * smoothstep(0.30 - aa / 3.0, 0.30 + aa / 3.0, fy) * (1.0 - smoothstep(0.78 - aa / 3.0, 0.78 + aa / 3.0, fy));
+    if (hgt < 2.8) win *= (use == 3 || use == 4) ? 1.0 : 0.0; // shop windows on the ground floor of shops
+    float sill = (1.0 - smoothstep(0.0, 0.03 + aa / 3.0, abs(fy - 0.28))) * step(0.27, fx) * step(fx, 0.75);
+    float band = 1.0 - smoothstep(0.0, 0.03 + aa / 3.0, abs(fy - 0.02)); // floor line
+    float glass = win * k;
+    vec3 c = base * (1.0 - 0.06 * band * k);
+    c = mix(c, base * 1.12, sill * k * 0.6 * (1.0 - glass));
+    return mix(c, vec3(0.10, 0.13, 0.17) + 0.05 * bHash(floor(vec2(u / 3.1, hgt / 3.0)) + vSeed), glass * 0.9); // glass
+  }
+  if (vShade < 0.85) { // pitched roof
+    vec2 d = normalize(N.xz + vec2(1e-5));
+    vec2 q = vec2(dot(P.xz, vec2(-d.y, d.x)), dot(P.xz, d) / max(N.y, 0.3));
+    if (metal) {
+      float k = 1.0 - smoothstep(0.04, 0.2, fw);
+      return base * (0.94 + 0.06 * sin(q.x * 25.13) * k);
+    }
+    float k = 1.0 - smoothstep(0.03, 0.16, fw);
+    float row = q.y / 0.32, ri = floor(row), rf = fract(row);
+    float cx = (q.x + mod(ri, 2.0) * 0.11) / 0.22, ci = floor(cx), cf = fract(cx);
+    float tileShade = 0.80 + 0.30 * rf;                       // each row of curved tiles gets lighter towards its lower edge
+    float joint = 1.0 - 0.35 * (1.0 - smoothstep(0.0, 0.10, rf)); // shadow line under each row
+    float vj = 1.0 - 0.12 * (1.0 - smoothstep(0.0, 0.08, min(cf, 1.0 - cf)));
+    float varc = 0.90 + 0.20 * bHash(vec2(ri, ci) + vSeed * 31.0);
+    float detail = tileShade * joint * vj * varc;
+    return base * mix(0.97, detail, k);
+  }
+  // flat roof
+  if (metal) {
+    float k = 1.0 - smoothstep(0.04, 0.2, fw);
+    return base * (0.95 + 0.05 * sin(P.x * 25.13) * k);
+  }
+  float k = 1.0 - smoothstep(0.03, 0.2, fw);
+  vec2 g = abs(fract(P.xz / 0.3 + 0.5) - 0.5) * 0.3;
+  float joint = 1.0 - smoothstep(0.005, 0.005 + fw, min(g.x, g.y));
+  float varc = 0.94 + 0.10 * bHash(floor(P.xz / 0.3) + vSeed * 17.0);
+  return base * mix(1.0, varc * (1.0 - 0.15 * joint), k);
+}
+`;
+
 function buildBuildings() {
   const B = bdata.b, P = bdata.p;
-  const pos = [], nrm = [], year = [], baseY = [], shade = [];
+  const pos = [], nrm = [], year = [], baseY = [], shade = [], useA = [], seedA = [];
   partStart = new Int32Array(P.length + 1);
   const v2 = (x, y) => new THREE.Vector2(x, y);
   const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _n = new THREE.Vector3();
@@ -530,7 +591,7 @@ function buildBuildings() {
         const ax = a.x, az = -a.y, bx = b.x, bz = -b.y;
         const ya = zOf(a.x, a.y), yb2 = zOf(b.x, b.y);
         pos.push(ax, yb, az, bx, yb, bz, bx, yb2, bz, ax, yb, az, bx, yb2, bz, ax, ya, az);
-        for (let k = 0; k < 6; k++) { nrm.push(nx, 0, nz); year.push(yr); baseY.push(yb); shade.push(1); }
+        for (let k = 0; k < 6; k++) { nrm.push(nx, 0, nz); year.push(yr); baseY.push(yb); shade.push(1); useA.push(bld[1]); seedA.push(seedOf(bi)); }
       }
     }
     // roof: one planar polygon, or the two halves of a gable
@@ -548,7 +609,7 @@ function buildBuildings() {
         if (_n.y < 0) _n.negate();
         if (!Number.isFinite(_n.y)) _n.set(0, 1, 0);
         const sh = roof && roof[0] ? 0.8 : 0.92; // pitched roofs darker than flat ones
-        for (const p of P3) { pos.push(p[0], p[1], p[2]); nrm.push(_n.x, _n.y, _n.z); year.push(yr); baseY.push(yb); shade.push(sh); }
+        for (const p of P3) { pos.push(p[0], p[1], p[2]); nrm.push(_n.x, _n.y, _n.z); year.push(yr); baseY.push(yb); shade.push(sh); useA.push(bld[1]); seedA.push(seedOf(bi)); }
       }
     }
   }
@@ -560,27 +621,31 @@ function buildBuildings() {
   g.setAttribute('aYear', new THREE.Float32BufferAttribute(year, 1));
   g.setAttribute('aBase', new THREE.Float32BufferAttribute(baseY, 1));
   g.setAttribute('aShade', new THREE.Float32BufferAttribute(shade, 1));
+  g.setAttribute('aUse', new THREE.Float32BufferAttribute(useA, 1));
+  g.setAttribute('aSeed', new THREE.Float32BufferAttribute(seedA, 1));
   g.computeBoundingSphere();
 
-  const uYear = { value: state.year };
+  const uYear = { value: state.year }, uReal = { value: 1 };
   const grow = (shader) => {
     shader.uniforms.uYear = uYear;
+    shader.uniforms.uReal = uReal;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nattribute float aYear;\nattribute float aBase;\nuniform float uYear;')
       .replace('#include <begin_vertex>', '#include <begin_vertex>\nfloat grow = clamp((uYear - aYear) / 2.0 + 1.0, 0.0, 1.0);\ntransformed.y = mix(aBase, transformed.y, grow);');
     // roofs a little darker than walls (aShade), so their shape reads in every colour mode
     if (shader.fragmentShader.includes('#include <color_fragment>')) {
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute float aShade;\nvarying float vShade;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvShade = aShade;');
+        .replace('#include <common>', '#include <common>\nattribute float aShade;\nattribute float aUse;\nattribute float aSeed;\nvarying float vShade;\nvarying float vUse;\nvarying float vSeed;\nvarying float vBaseB;\nvarying vec3 vWorldB;\nvarying vec3 vNrmB;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvShade = aShade; vUse = aUse; vSeed = aSeed; vBaseB = aBase; vNrmB = normal;\nvWorldB = (modelMatrix * vec4(transformed, 1.0)).xyz;');
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying float vShade;')
-        .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb *= vShade;');
+        .replace('#include <common>', '#include <common>\nvarying float vShade;\nvarying float vUse;\nvarying float vSeed;\nvarying float vBaseB;\nvarying vec3 vWorldB;\nvarying vec3 vNrmB;\nuniform float uReal;\n' + BUILDING_GLSL)
+        .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb *= vShade;\nif (uReal > 0.5) diffuseColor.rgb = buildingDetail(diffuseColor.rgb);');
     }
   };
   buildingMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
   buildingMat.onBeforeCompile = grow;
   buildingMat.userData.uYear = uYear;
+  buildingMat.userData.uReal = uReal;
   buildingMesh = new THREE.Mesh(g, buildingMat);
   buildingMesh.castShadow = true;
   buildingMesh.receiveShadow = true;
@@ -975,6 +1040,17 @@ function setTrees(on) {
 }
 
 const hex = (c) => new THREE.Color(c);
+// realistic colours by use (Cadastre) and a per-building random pick: [walls, pitched roof, flat roof]
+const REAL = {
+  home: [['#e9dcc6', '#efe6d6', '#e2cfb0', '#f2ede4', '#dccbb1', '#e8d5bd', '#d8c3a6', '#ead9c0'], ['#b5583a', '#a9512f', '#bf633f', '#9f4a2c', '#b96a48'], ['#bba892', '#c4b49e', '#ad9d88', '#b9ab98']],
+  industry: [['#c9ccd0', '#b8bec6', '#d6d7d8', '#aeb6bf', '#c2c6c2'], ['#b6bcc3', '#a4acb5', '#c7ccd1', '#9eaab6'], ['#bfc3c6', '#aeb4b9', '#c9cbcb']],
+  shop: [['#dcdad5', '#cfd3d6', '#e3ddd2'], ['#b5583a', '#aab0b6'], ['#c2c3c1', '#b7b9b8']],
+  public: [['#e4d8c4', '#dccdb5', '#e8e0d0'], ['#b5583a', '#a9512f'], ['#bdae98', '#c6b9a5']],
+  farm: [['#d8c7a8', '#cdb994'], ['#a9512f', '#b5583a'], ['#b9a58c']],
+};
+const REAL_BY_USE = ['home', 'farm', 'industry', 'shop', 'shop', 'public'];
+const realColors = Object.fromEntries(Object.entries(REAL).map(([k, v]) => [k, v.map((list) => list.map(hex))]));
+const seedOf = (bi) => { const x = Math.sin(bi * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
 function partColor(pi) {
   const p = bdata.p[pi], b = bdata.b[p[0]];
   switch (state.mode) {
@@ -984,6 +1060,7 @@ function partColor(pi) {
       if (p[4] < 0 || p[1] <= 0) return UNKNOWN;
       return POTENTIAL.find((a) => a.test(p[4] - p[1])).c;
     }
+    case 'real': return null; // per vertex, see paintBuildings
     default: return b[1] >= 0 ? USE_COLORS[b[1]] : UNKNOWN;
   }
 }
@@ -991,11 +1068,23 @@ function paintBuildings() {
   const col = buildingMesh.geometry.attributes.color;
   const cache = new Map();
   const sel = new THREE.Color('#ffd23f');
+  const shadeA = buildingMesh.geometry.attributes.aShade;
+  buildingMat.userData.uReal.value = state.mode === 'real' ? 1 : 0;
   for (let pi = 0; pi < bdata.p.length; pi++) {
     const isSel = state.selected >= 0 && bdata.p[pi][0] === state.selected;
     let c;
     if (isSel) c = sel;
-    else {
+    else if (state.mode === 'real') {
+      const bi = bdata.p[pi][0], use = bdata.b[bi][1], sd = seedOf(bi);
+      const set = realColors[REAL_BY_USE[use] || 'home'];
+      const pick = (list, k) => list[Math.floor(((sd * (k + 1) * 7.31) % 1) * list.length)];
+      const wall = pick(set[0], 0), pitched = pick(set[1], 1), flat = pick(set[2], 2);
+      for (let v = partStart[pi]; v < partStart[pi + 1]; v++) {
+        const sh = shadeA.getX(v), cc = sh > 0.95 ? wall : sh > 0.85 ? flat : pitched;
+        col.setXYZ(v, cc.r, cc.g, cc.b);
+      }
+      continue;
+    } else {
       const h = partColor(pi);
       c = cache.get(h) || cache.set(h, hex(h)).get(h); // THREE.Color converts hex (sRGB) to linear
     }
@@ -1007,6 +1096,11 @@ function paintBuildings() {
 
 // ---------- legend ----------
 function renderLegend() {
+  if (state.mode === 'real') {
+    $('legend').innerHTML = '';
+    $('mode-hint').textContent = MODES.real.hint;
+    return;
+  }
   const counts = new Map();
   for (let pi = 0; pi < bdata.p.length; pi++) {
     const p = bdata.p[pi];

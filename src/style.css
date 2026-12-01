@@ -121,3 +121,6 @@ button { font: inherit; color: inherit; }
   .nav-group button { width: 38px; height: 38px; }
   #help { bottom: auto; top: 12px; left: 12px; right: 60px; transform: none; border-radius: 12px; }
 }
+
+/* five building modes: two rows */
+#mode { display: grid; grid-template-columns: repeat(3, 1fr); }
