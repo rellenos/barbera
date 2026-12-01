@@ -1,0 +1,391 @@
+// Builds the static data for the 3D view of Barberà del Vallès.
+// Sources (all open data):
+//   ICGC   municipal boundary 1:5000 and 5 m terrain model (WCS)
+//   Catastro INSPIRE buildings: footprint, floors, use, year, dwellings
+//   AMB    urban planning (planejament refós): zoning (pcd) and allowed floors (pvl)
+//   OSM    streets, rail, water, parks (Overpass)
+// Output goes to public/data. Raw downloads are cached in data/raw (pass --refresh to download again).
+// Coordinates are ETRS89 / UTM 31N, stored as integer decimetres relative to the scene origin.
+import fs from 'node:fs';
+import path from 'node:path';
+import yauzl from 'yauzl';
+import { toUtm, fromUtm } from './utm.mjs';
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..');
+const RAW = path.join(ROOT, 'data/raw');
+const OUT = path.join(ROOT, 'public/data');
+const REFRESH = process.argv.includes('--refresh');
+const UA = 'barbera-3d build script';
+const log = (...a) => console.log(...a);
+fs.mkdirSync(RAW, { recursive: true });
+fs.mkdirSync(OUT, { recursive: true });
+
+const MUNI_CODE = '08252'; // INE
+const MUNIS_URL = 'https://datacloud.icgc.cat/datacloud/divisions-administratives/json_unzip/divisions-administratives-v2r2-municipis-5000-20260120.json';
+const CATASTRO_URL = 'https://www.catastro.hacienda.gob.es/INSPIRE/Buildings/08/08252-BARBERA%20DEL%20VALLES/A.ES.SDGC.BU.08252.zip';
+// The ICGC proxy appends the resolution to the coverage name: "icc:met" is served as "icc:met5" (5 m terrain model).
+const WCS_URL = 'https://geoserveis.icgc.cat/icc_mdt/wcs/service';
+const WCS_COVERAGE = 'icc:met';
+const AMB_URL = 'https://geoportal.amb.cat/geoserveis/rest/services/qualificacio_refos/MapServer';
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
+
+const MARGIN = 500; // m of context around the municipality
+const DEM_CELL = 5; // m, source grid
+const MESH_CELL = 10; // m, terrain mesh grid sent to the browser
+
+// ---------- helpers ----------
+async function download(url, file, opts = {}) {
+  if (!REFRESH && fs.existsSync(file) && fs.statSync(file).size > 0) return file;
+  log('  downloading', url.slice(0, 110));
+  for (let i = 0; i < 3; i++) {
+    try {
+      const res = await fetch(url, { headers: { 'User-Agent': UA }, ...opts });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+      return file;
+    } catch (e) {
+      log('   retry', i + 1, e.message);
+      await new Promise((r) => setTimeout(r, 2000 * (i + 1)));
+    }
+  }
+  throw new Error('download failed: ' + url);
+}
+async function getJson(url, file) {
+  await download(url, file);
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+const dm = (v) => Math.round(v * 10);
+function unzip(file, dir) { // flat: every entry goes to dir/<basename>
+  return new Promise((resolve, reject) => {
+    yauzl.open(file, { lazyEntries: true }, (err, zip) => {
+      if (err) return reject(err);
+      zip.on('entry', (e) => {
+        if (e.fileName.endsWith('/')) return zip.readEntry();
+        zip.openReadStream(e, (er, rs) => {
+          if (er) return reject(er);
+          rs.pipe(fs.createWriteStream(path.join(dir, path.basename(e.fileName)))).on('finish', () => zip.readEntry());
+        });
+      });
+      zip.on('end', resolve);
+      zip.readEntry();
+    });
+  });
+}
+
+function ringArea(r) { // flat [x,y,...]
+  let a = 0;
+  for (let i = 0, n = r.length; i < n; i += 2) {
+    const j = (i + 2) % n;
+    a += r[i] * r[j + 1] - r[j] * r[i + 1];
+  }
+  return a / 2;
+}
+function pointInRing(x, y, r) {
+  let inside = false;
+  for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
+    const xi = r[i], yi = r[i + 1], xj = r[j], yj = r[j + 1];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function pointInPoly(x, y, rings) {
+  if (!pointInRing(x, y, rings[0])) return false;
+  for (let k = 1; k < rings.length; k++) if (pointInRing(x, y, rings[k])) return false;
+  return true;
+}
+function bboxOf(rings) {
+  let a = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const r of rings) for (let i = 0; i < r.length; i += 2) {
+    a = [Math.min(a[0], r[i]), Math.min(a[1], r[i + 1]), Math.max(a[2], r[i]), Math.max(a[3], r[i + 1])];
+  }
+  return a;
+}
+// Simple grid index of polygons for point-in-polygon lookups.
+function polyIndex(polys, cell = 200) {
+  const grid = new Map();
+  polys.forEach((p, i) => {
+    const b = p.bbox;
+    for (let gx = Math.floor(b[0] / cell); gx <= Math.floor(b[2] / cell); gx++)
+      for (let gy = Math.floor(b[1] / cell); gy <= Math.floor(b[3] / cell); gy++) {
+        const k = gx + ',' + gy;
+        if (!grid.has(k)) grid.set(k, []);
+        grid.get(k).push(i);
+      }
+  });
+  return (x, y) => {
+    const list = grid.get(Math.floor(x / cell) + ',' + Math.floor(y / cell)) || [];
+    let best = -1, bestArea = Infinity;
+    for (const i of list) {
+      const p = polys[i];
+      if (x < p.bbox[0] || x > p.bbox[2] || y < p.bbox[1] || y > p.bbox[3]) continue;
+      if (pointInPoly(x, y, p.rings) && p.area < bestArea) { best = i; bestArea = p.area; }
+    }
+    return best;
+  };
+}
+function centroid(ring) {
+  let a = 0, cx = 0, cy = 0;
+  for (let i = 0, n = ring.length; i < n; i += 2) {
+    const j = (i + 2) % n, f = ring[i] * ring[j + 1] - ring[j] * ring[i + 1];
+    a += f; cx += (ring[i] + ring[j]) * f; cy += (ring[i + 1] + ring[j + 1]) * f;
+  }
+  if (Math.abs(a) < 1e-9) return [ring[0], ring[1]];
+  return [cx / (3 * a), cy / (3 * a)];
+}
+
+// ---------- 1. boundary and scene frame ----------
+log('Boundary (ICGC 1:5000)');
+const munis = await getJson(MUNIS_URL, path.join(RAW, 'municipis-5000.json'));
+const muni = munis.features.find((f) => f.properties.CODIMUNI.startsWith(MUNI_CODE));
+const polysLL = muni.geometry.type === 'Polygon' ? [muni.geometry.coordinates] : muni.geometry.coordinates;
+const boundaryUtm = polysLL.map((poly) => poly.map((ring) => ring.flatMap(([lon, lat]) => toUtm(lon, lat))));
+const bb = bboxOf(boundaryUtm.flat());
+const frame = {
+  minE: Math.floor((bb[0] - MARGIN) / 100) * 100,
+  minN: Math.floor((bb[1] - MARGIN) / 100) * 100,
+  maxE: Math.ceil((bb[2] + MARGIN) / 100) * 100,
+  maxN: Math.ceil((bb[3] + MARGIN) / 100) * 100,
+};
+frame.E0 = Math.round((frame.minE + frame.maxE) / 2);
+frame.N0 = Math.round((frame.minN + frame.maxN) / 2);
+const inFrame = (x, y) => x >= frame.minE && x <= frame.maxE && y >= frame.minN && y <= frame.maxN;
+const rel = (x, y) => [dm(x - frame.E0), dm(y - frame.N0)];
+const relRing = (r) => { const o = []; for (let i = 0; i < r.length; i += 2) o.push(...rel(r[i], r[i + 1])); return o; };
+log('  frame', frame, ((frame.maxE - frame.minE) / 1000).toFixed(1) + ' x ' + ((frame.maxN - frame.minN) / 1000).toFixed(1) + ' km');
+
+// ---------- 2. terrain (ICGC 5 m) ----------
+log('Terrain (ICGC MET 5 m, WCS)');
+const nx = (frame.maxE - frame.minE) / DEM_CELL, ny = (frame.maxN - frame.minN) / DEM_CELL;
+const demFile = path.join(RAW, 'met5.asc');
+await download(`${WCS_URL}?SERVICE=WCS&VERSION=1.0.0&REQUEST=GetCoverage&COVERAGE=${WCS_COVERAGE}&CRS=EPSG:25831`
+  + `&BBOX=${frame.minE},${frame.minN},${frame.maxE},${frame.maxN}&WIDTH=${nx}&HEIGHT=${ny}&FORMAT=ARCGRID`, demFile);
+const dem = (() => {
+  const txt = fs.readFileSync(demFile, 'utf8');
+  if (!txt.startsWith('NCOLS')) throw new Error('terrain: unexpected response ' + txt.slice(0, 200));
+  const lines = txt.split('\n');
+  const hdr = {};
+  let i = 0;
+  for (; i < 6; i++) { const [k, v] = lines[i].trim().split(/\s+/); hdr[k.toUpperCase()] = +v; }
+  const vals = new Float32Array(hdr.NCOLS * hdr.NROWS);
+  let k = 0;
+  for (; i < lines.length; i++) for (const v of lines[i].trim().split(/\s+/)) if (v !== '') vals[k++] = +v;
+  // fill nodata with the nearest previous value (rare at the edges)
+  for (let j = 0; j < vals.length; j++) if (vals[j] === hdr.NODATA_VALUE) vals[j] = j ? vals[j - 1] : 100;
+  return { ...hdr, vals }; // row 0 = north
+})();
+const demAt = (x, y) => { // bilinear, UTM metres
+  const fx = (x - dem.XLLCORNER) / dem.CELLSIZE - 0.5;
+  const fy = (dem.YLLCORNER + dem.NROWS * dem.CELLSIZE - y) / dem.CELLSIZE - 0.5;
+  const x0 = Math.max(0, Math.min(dem.NCOLS - 2, Math.floor(fx))), y0 = Math.max(0, Math.min(dem.NROWS - 2, Math.floor(fy)));
+  const tx = Math.max(0, Math.min(1, fx - x0)), ty = Math.max(0, Math.min(1, fy - y0));
+  const v = (c, r) => dem.vals[r * dem.NCOLS + c];
+  return (v(x0, y0) * (1 - tx) + v(x0 + 1, y0) * tx) * (1 - ty) + (v(x0, y0 + 1) * (1 - tx) + v(x0 + 1, y0 + 1) * tx) * ty;
+};
+const mx = (frame.maxE - frame.minE) / MESH_CELL + 1, my = (frame.maxN - frame.minN) / MESH_CELL + 1;
+let minH = Infinity, maxH = -Infinity;
+const meshH = new Float32Array(mx * my);
+for (let r = 0; r < my; r++) for (let c = 0; c < mx; c++) {
+  const h = demAt(frame.minE + c * MESH_CELL, frame.maxN - r * MESH_CELL);
+  meshH[r * mx + c] = h; minH = Math.min(minH, h); maxH = Math.max(maxH, h);
+}
+const base = Math.floor(minH);
+const terrain = new Uint16Array(mx * my);
+for (let i = 0; i < terrain.length; i++) terrain[i] = Math.round((meshH[i] - base) * 100); // cm above base
+fs.writeFileSync(path.join(OUT, 'terrain.bin'), Buffer.from(terrain.buffer));
+log(`  ${mx} x ${my} vertices, ${minH.toFixed(1)}-${maxH.toFixed(1)} m`);
+
+// ---------- 3. urban planning (AMB) ----------
+async function ambLayer(layer, fields, file) {
+  const cache = path.join(RAW, file);
+  if (!REFRESH && fs.existsSync(cache)) return JSON.parse(fs.readFileSync(cache, 'utf8'));
+  const out = [];
+  for (let offset = 0; ; offset += 1000) {
+    const url = `${AMB_URL}/${layer}/query?where=1%3D1&geometry=${frame.minE},${frame.minN},${frame.maxE},${frame.maxN}`
+      + `&geometryType=esriGeometryEnvelope&inSR=25831&outSR=25831&spatialRel=esriSpatialRelIntersects`
+      + `&outFields=${fields}&returnGeometry=true&orderByFields=OBJECTID&resultOffset=${offset}&resultRecordCount=1000&f=json`;
+    const res = await fetch(url, { headers: { 'User-Agent': UA } });
+    const j = await res.json();
+    if (j.error) throw new Error('AMB: ' + JSON.stringify(j.error));
+    out.push(...j.features);
+    log(`  layer ${layer}: ${out.length}`);
+    if (!j.exceededTransferLimit && j.features.length < 1000) break;
+  }
+  fs.writeFileSync(cache, JSON.stringify(out));
+  return out;
+}
+log('Urban planning (AMB)');
+const quRaw = await ambLayer(0, 'OBJECTID,EQUI_PGM,COLOR,CLAU_URB,DESCRIP,NOMMUNI,REGIM', 'amb-pcd.json');
+const vlRaw = await ambLayer(2, 'OBJECTID,PLANTES,CLAU,NOMMUNI', 'amb-pvl.json');
+const trames = await getJson(`${AMB_URL}/16?f=json`, path.join(RAW, 'amb-qu-trames.json'));
+const palette = {};
+for (const u of trames.drawingInfo.renderer.uniqueValueInfos) {
+  const c = u.symbol.color;
+  palette[u.value] = { c: '#' + c.slice(0, 3).map((v) => v.toString(16).padStart(2, '0')).join(''), a: c[3] / 255, l: u.label };
+}
+const toPolys = (feats) => feats.filter((f) => f.geometry?.rings?.length).map((f) => {
+  // esri rings: outer rings clockwise, holes counter-clockwise; split into polygons
+  const polys = [];
+  for (const ring of f.geometry.rings) {
+    const flat = ring.flat();
+    if (ringArea(flat) < 0 || !polys.length) polys.push([flat]); else polys[polys.length - 1].push(flat);
+  }
+  return polys.map((rings) => ({ a: f.attributes, rings, bbox: bboxOf(rings), area: Math.abs(ringArea(rings[0])) }));
+}).flat();
+const zonePolys = toPolys(quRaw);
+const volPolys = toPolys(vlRaw);
+// zone legend: one entry per key+description
+const zoneKeys = [];
+const zoneKeyIdx = new Map();
+for (const p of zonePolys) {
+  const k = (p.a.COLOR || p.a.EQUI_PGM || '?') + '|' + (p.a.DESCRIP || '') + '|' + (p.a.CLAU_URB || '');
+  if (!zoneKeyIdx.has(k)) {
+    zoneKeyIdx.set(k, zoneKeys.length);
+    const key = p.a.COLOR || p.a.EQUI_PGM || '?';
+    const pal = palette[key] || palette[key.replace(/\*$/, '')] || null;
+    zoneKeys.push({ key, desc: p.a.DESCRIP || '', clau: p.a.CLAU_URB || '', color: pal?.c || '#cccccc', alpha: pal ? pal.a : 1, pgm: pal?.l || '' });
+  }
+  p.z = zoneKeyIdx.get(k);
+}
+const allowedFloors = (s) => { // "B+2" -> 3, "PB+3" -> 4, "PX+3" -> 4, "B" -> 1; "ED" (existing building) -> -1
+  if (!s) return -1;
+  const m = String(s).toUpperCase().match(/^(?:P?B|PX)(?:\s*\+\s*(\d+))?/);
+  return m ? 1 + (+m[1] || 0) : -1;
+};
+const zoneAt = polyIndex(zonePolys);
+const volAt = polyIndex(volPolys);
+log(`  ${zonePolys.length} zone polygons (${zoneKeys.length} classes), ${volPolys.length} volume polygons`);
+
+// ---------- 4. buildings (Catastro INSPIRE) ----------
+log('Buildings (Catastro INSPIRE)');
+const catDir = path.join(RAW, 'catastro');
+fs.mkdirSync(catDir, { recursive: true });
+const catZip = await download(CATASTRO_URL, path.join(catDir, 'bu.zip'));
+const partFile = path.join(catDir, 'A.ES.SDGC.BU.08252.buildingpart.gml');
+if (REFRESH || !fs.existsSync(partFile)) await unzip(catZip, catDir);
+const bGml = fs.readFileSync(path.join(catDir, 'A.ES.SDGC.BU.08252.building.gml'), 'utf8');
+const pGml = fs.readFileSync(partFile, 'utf8');
+const USES = { '1_residential': 0, '2_agriculture': 1, '3_industrial': 2, '4_1_office': 3, '4_2_retail': 4, '4_3_publicServices': 5 };
+const buildings = [];
+const bIdx = new Map();
+for (const m of bGml.matchAll(/<bu-ext2d:Building gml:id="ES\.SDGC\.BU\.([^"]+)">([\s\S]*?)<\/bu-ext2d:Building>/g)) {
+  const s = m[2];
+  const g = (re) => (s.match(re) || [])[1];
+  const year = +(g(/<bu-core2d:beginning>(\d{4})/) || 0);
+  const use = USES[g(/<bu-ext2d:currentUse>([^<]+)/)] ?? -1;
+  bIdx.set(m[1], buildings.length);
+  buildings.push([m[1], use, year, +(g(/<bu-ext2d:numberOfDwellings>(\d+)/) || 0), +(g(/<bu-ext2d:value uom="m2">(\d+)/) || 0), -1]);
+}
+const parts = [];
+let skipped = 0;
+for (const m of pGml.matchAll(/<bu-ext2d:BuildingPart gml:id="ES\.SDGC\.BU\.([^"]+)_part\d+">([\s\S]*?)<\/bu-ext2d:BuildingPart>/g)) {
+  const s = m[2];
+  const b = bIdx.get(m[1]);
+  if (b === undefined) { skipped++; continue; }
+  const rings = [...s.matchAll(/<gml:posList[^>]*>([^<]+)<\/gml:posList>/g)].map((x) => {
+    const v = x[1].trim().split(/\s+/).map(Number);
+    if (v[0] === v[v.length - 2] && v[1] === v[v.length - 1]) v.length -= 2; // drop closing point
+    return v;
+  });
+  if (!rings.length || rings[0].length < 6) { skipped++; continue; }
+  const [cx, cy] = centroid(rings[0]);
+  if (!inFrame(cx, cy)) { skipped++; continue; }
+  const floors = +((s.match(/numberOfFloorsAboveGround>(\d+)/) || [])[1] || 0);
+  const below = +((s.match(/numberOfFloorsBelowGround>(\d+)/) || [])[1] || 0);
+  let ground = Infinity;
+  for (const r of rings.slice(0, 1)) for (let i = 0; i < r.length; i += 2) ground = Math.min(ground, demAt(r[i], r[i + 1]));
+  const zi = zoneAt(cx, cy), vi = volAt(cx, cy);
+  if (zi >= 0 && buildings[b][5] < 0) buildings[b][5] = zonePolys[zi].z;
+  parts.push([b, floors, below, dm(ground - base), vi >= 0 ? allowedFloors(volPolys[vi].a.PLANTES) : -1, rings.map(relRing)]);
+}
+log(`  ${buildings.length} buildings, ${parts.length} parts (${skipped} skipped)`);
+
+// ---------- 5. OSM context ----------
+log('OSM (Overpass)');
+const corners = [[frame.minE, frame.minN], [frame.maxE, frame.maxN], [frame.minE, frame.maxN], [frame.maxE, frame.minN]]
+  .map(([x, y]) => fromUtm(x, y));
+const south = Math.min(...corners.map((c) => c[1])), north = Math.max(...corners.map((c) => c[1]));
+const west = Math.min(...corners.map((c) => c[0])), east = Math.max(...corners.map((c) => c[0]));
+const OSM_QUERY = `[out:json][timeout:120][bbox:${south},${west},${north},${east}];
+(
+  way["highway"];
+  way["railway"~"^(rail|light_rail|subway|platform)$"];
+  way["waterway"~"^(river|stream|canal)$"];
+  way["natural"~"^(water|wood|scrub|grassland)$"];
+  way["landuse"~"^(forest|grass|meadow|farmland|orchard|vineyard|recreation_ground|cemetery|allotments|railway)$"];
+  way["leisure"~"^(park|garden|pitch|playground|swimming_pool|sports_centre|golf_course)$"];
+  way["amenity"="parking"];
+  relation["natural"="water"];
+  relation["landuse"~"^(forest|grass|meadow|farmland)$"];
+  relation["leisure"="park"];
+);
+out geom;`;
+const osmFile = path.join(RAW, 'osm.json');
+let osm = null;
+if (!REFRESH && fs.existsSync(osmFile)) osm = JSON.parse(fs.readFileSync(osmFile, 'utf8'));
+for (const url of (REFRESH || !osm) && !process.argv.includes('--no-osm') ? OVERPASS : []) {
+  try {
+    log('  ', url);
+    const res = await fetch(url, { method: 'POST', headers: { 'User-Agent': UA, 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(OSM_QUERY), signal: AbortSignal.timeout(180000) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    osm = await res.json();
+    fs.writeFileSync(osmFile, JSON.stringify(osm));
+    break;
+  } catch (e) { log('   failed:', e.message); }
+}
+if (!osm) { log('  WARNING: all Overpass servers failed and there is no cache; streets will be missing'); osm = { elements: [] }; }
+const classify = (t) => {
+  if (t.highway) {
+    if (/^(motorway|trunk)(_link)?$/.test(t.highway)) return 'hw1';
+    if (/^(primary|secondary)(_link)?$/.test(t.highway)) return 'hw2';
+    if (/^(tertiary|unclassified|residential|living_street|service|pedestrian)(_link)?$/.test(t.highway)) return t.area === 'yes' ? 'plaza' : t.highway === 'service' ? 'hw4' : t.highway === 'pedestrian' ? 'hwp' : 'hw3';
+    if (/^(footway|path|cycleway|steps|track|bridleway)$/.test(t.highway)) return 'path';
+    return null;
+  }
+  if (t.railway === 'platform') return 'platform';
+  if (t.railway) return 'rail';
+  if (t.waterway) return 'river';
+  if (t.natural === 'water' || t.leisure === 'swimming_pool') return 'water';
+  if (t.natural === 'wood' || t.landuse === 'forest') return 'wood';
+  if (t.natural === 'scrub' || t.natural === 'grassland' || t.landuse === 'meadow' || t.landuse === 'grass') return 'grass';
+  if (/^(farmland|orchard|vineyard|allotments)$/.test(t.landuse)) return 'farm';
+  if (t.leisure === 'park' || t.leisure === 'garden' || t.leisure === 'playground' || t.landuse === 'recreation_ground' || t.leisure === 'golf_course') return 'park';
+  if (t.leisure === 'pitch' || t.leisure === 'sports_centre') return 'pitch';
+  if (t.landuse === 'cemetery') return 'cemetery';
+  if (t.landuse === 'railway') return 'railarea';
+  if (t.amenity === 'parking') return 'parking';
+  return null;
+};
+const AREA_KINDS = new Set(['water', 'wood', 'grass', 'farm', 'park', 'pitch', 'cemetery', 'railarea', 'parking', 'plaza', 'platform']);
+const osmOut = [];
+const projLine = (geom) => geom.flatMap((p) => rel(...toUtm(p.lon, p.lat)));
+for (const e of osm.elements) {
+  const k = classify(e.tags || {});
+  if (!k) continue;
+  const area = AREA_KINDS.has(k) && !(k === 'platform' && e.type === 'way' && e.geometry && (e.geometry[0].lat !== e.geometry.at(-1).lat));
+  if (e.type === 'way' && e.geometry) {
+    const line = projLine(e.geometry);
+    const t = e.tags;
+    osmOut.push(area ? { k, r: [line] } : { k, l: line, b: t.bridge ? 1 : 0, t: t.tunnel ? 1 : 0, n: t.name || undefined });
+  } else if (e.type === 'relation' && e.members) {
+    const rings = e.members.filter((m) => m.geometry && m.role === 'outer').map((m) => projLine(m.geometry));
+    if (rings.length) osmOut.push({ k, r: rings, mp: 1 });
+  }
+}
+log(`  ${osmOut.length} OSM features`);
+
+// ---------- 6. write ----------
+const meta = {
+  name: 'Barberà del Vallès',
+  generated: new Date().toISOString().slice(0, 10),
+  frame,
+  terrain: { nx: mx, ny: my, cell: MESH_CELL, base, minH, maxH },
+  boundary: boundaryUtm.map((poly) => poly.map(relRing)),
+  uses: ['Residencial', 'Agrari', 'Industrial', 'Oficines', 'Comercial', 'Serveis públics'],
+  zones: zoneKeys,
+  sources: ['ICGC', 'Catastro', 'AMB', 'OpenStreetMap'],
+};
+fs.writeFileSync(path.join(OUT, 'meta.json'), JSON.stringify(meta));
+fs.writeFileSync(path.join(OUT, 'buildings.json'), JSON.stringify({ b: buildings, p: parts }));
+fs.writeFileSync(path.join(OUT, 'zones.json'), JSON.stringify(zonePolys.map((p) => ({ z: p.z, r: p.rings.map(relRing) }))));
+fs.writeFileSync(path.join(OUT, 'osm.json'), JSON.stringify(osmOut));
+for (const f of fs.readdirSync(OUT)) log('  ', f, (fs.statSync(path.join(OUT, f)).size / 1024).toFixed(0) + ' KB');

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ca">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Barberà 3D</title>
+  <meta name="description" content="Barberà del Vallès en 3D, construïda amb dades obertes: edificis del Cadastre, relleu de l'ICGC, planejament de l'AMB i OpenStreetMap.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600&display=swap">
+</head>
+<body>
+  <div id="scene"></div>
+
+  <aside id="panel" aria-label="Controls">
+    <header>
+      <h1>Barberà <span>3D</span></h1>
+      <p class="sub">La ciutat feta amb dades obertes</p>
+    </header>
+
+    <section>
+      <h2>Edificis</h2>
+      <div class="seg" id="mode" role="radiogroup" aria-label="Color dels edificis">
+        <button data-mode="us" role="radio">Ús</button>
+        <button data-mode="any" role="radio">Antiguitat</button>
+        <button data-mode="alcada" role="radio">Plantes</button>
+        <button data-mode="potencial" role="radio">Potencial</button>
+      </div>
+      <p class="hint" id="mode-hint"></p>
+      <ul class="legend" id="legend"></ul>
+    </section>
+
+    <section>
+      <h2>Terra</h2>
+      <div class="seg" id="ground" role="radiogroup" aria-label="Mapa del terra">
+        <button data-ground="mapa" role="radio">Mapa</button>
+        <button data-ground="planejament" role="radio">Planejament</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Com ha crescut</h2>
+      <div class="timeline">
+        <button id="play" class="play" aria-label="Reprodueix">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z"/></svg>
+        </button>
+        <input id="year" type="range" min="1880" max="2026" step="1" value="2026" aria-label="Any de construcció">
+        <output id="year-out">2026</output>
+      </div>
+      <p class="hint" id="year-hint"></p>
+    </section>
+
+    <footer>
+      <p>Eina no oficial. Les alçades són estimades a partir del nombre de plantes del Cadastre i el planejament no té valor normatiu.</p>
+      <p>Dades: <a href="https://www.sedecatastro.gob.es/" target="_blank" rel="noopener">Cadastre</a> · <a href="https://www.icgc.cat/" target="_blank" rel="noopener">ICGC</a> · <a href="https://geoportalplanejament.amb.cat/" target="_blank" rel="noopener">AMB</a> · <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a></p>
+      <p><a href="https://deiyx.cat/">deiyx.cat</a> · <span id="generated"></span></p>
+    </footer>
+  </aside>
+
+  <div id="card" hidden></div>
+
+  <div id="loader" role="status">
+    <div class="ld-mark">Barberà <span>3D</span></div>
+    <div class="ld-text" id="ld-text">Carregant…</div>
+    <div class="ld-bar"><i id="ld-bar"></i></div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
