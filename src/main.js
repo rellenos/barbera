@@ -1,4 +1,4 @@
-// Barberà 3D: terrain (ICGC), buildings (Catastro), planning (AMB) and streets (OSM) in a Three.js scene.
+// Barberà des de dalt: terrain (ICGC), buildings (Catastro), planning (AMB) and streets (OSM) in a Three.js scene.
 // Scene units are metres. x = easting - E0, z = -(northing - N0), y = height above meta.terrain.base.
 import './style.css';
 import * as THREE from 'three';
@@ -999,46 +999,176 @@ async function loadKerbs() {
   invalidate(true);
 }
 
-// ---------- rails (scripts/rail.mjs) ----------
-// Two steel rails per track (Iberian gauge) on the ballast and sleepers of the ground tiles. rails.bin has the
-// format of kerbs.bin. Shown with the kerbs: near the camera, in the map view.
+// ---------- railway track and bridges ----------
+// rails.bin: per track axis, points every metre [x, y, dz] (dm; dz = height above the terrain, on bridges).
+// Each track is a ballast bed in 3D (a trapezoid 4.2 m at the foot, 2.9 m on top, 0.32 m high) with concrete
+// sleepers every 0.6 m drawn on its top by the shader, and two steel rails at Iberian gauge on the sleepers.
 let railMesh;
+const BALLAST_TOP = 0.32;
+function trackFrame(pts, n, zOf) {
+  // centre points in scene coordinates and the horizontal normal (to the left) at each point, mitred
+  const P = [], Nn = [];
+  for (let i = 0; i < n; i++) {
+    const x = pts[i * 3] / 10, y = pts[i * 3 + 1] / 10;
+    P.push([x, zOf(i, x, y), -y]);
+  }
+  for (let i = 0; i < n; i++) {
+    const a = P[Math.max(0, i - 1)], b = P[Math.min(n - 1, i + 1)];
+    const dx = b[0] - a[0], dz = b[2] - a[2], l = Math.hypot(dx, dz) || 1;
+    Nn.push([dz / l, -dx / l]); // left of the direction of travel, in (x, z)
+  }
+  return { P, Nn };
+}
+function ballastShader(shader) {
+  shader.vertexShader = shader.vertexShader
+    .replace('#include <common>', '#include <common>\nattribute vec2 aUV;\nvarying vec2 vUV;\nvarying vec3 vWB;')
+    .replace('#include <begin_vertex>', '#include <begin_vertex>\nvUV = aUV;\nvWB = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+  shader.fragmentShader = shader.fragmentShader
+    .replace('#include <common>', `#include <common>
+varying vec2 vUV;
+varying vec3 vWB;
+float rHash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }`)
+    .replace('#include <map_fragment>', `#include <map_fragment>
+  {
+    float fu = fwidth(vUV.x), k = 1.0 - smoothstep(0.08, 0.3, fu);
+    float stone = 0.82 + 0.30 * rHash(floor(vWB.xz * 14.0)) * (1.0 - smoothstep(0.03, 0.12, fu));
+    vec3 gravel = vec3(0.47, 0.45, 0.42) * stone;
+    float m = mod(vUV.x, 0.6);
+    float sl = smoothstep(0.0, fu + 0.01, m) * (1.0 - smoothstep(0.24, 0.24 + fu + 0.01, m)) * (1.0 - smoothstep(1.28, 1.32, abs(vUV.y)));
+    vec3 conc = vec3(0.66, 0.64, 0.60);
+    diffuseColor.rgb = mix(gravel, mix(gravel, conc, 0.4), 1.0 - k); // far away: the average
+    diffuseColor.rgb = mix(diffuseColor.rgb, conc, sl * k);
+  }`);
+}
 async function loadRails() {
   const buf = await fetch(DATA + 'rails.bin').then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
   if (!buf) return;
   const count = new Uint32Array(buf, 0, 1)[0];
   let off = 4;
-  const pos = [], nrm = [];
-  const HW = 0.036, TOP = 0.2, FOOT = -0.02; // half width of the head, height above the ground
-  const quad = (A, B, C, D, n) => { pos.push(...A, ...B, ...C, ...A, ...C, ...D); for (let k = 0; k < 6; k++) nrm.push(...n); };
+  const bed = [], bedUV = [], side = [], rail = [];
+  const tri = (arr, ...v) => { for (const p of v) arr.push(...p); };
   for (let r = 0; r < count; r++) {
     const n = new Uint32Array(buf, off, 1)[0];
     off += 4;
-    const pts = new Int16Array(buf, off, n * 2);
-    off += n * 4 + ((n * 4) % 4 ? 4 - ((n * 4) % 4) : 0);
+    const pts = new Int16Array(buf, off, n * 3);
+    off += n * 6 + ((n * 6) % 4 ? 4 - ((n * 6) % 4) : 0);
+    const { P, Nn } = trackFrame(pts, n, (i, x, y) => heightAt(x, -y) + pts[i * 3 + 2] / 10);
+    const at = (i, o, h) => [P[i][0] + Nn[i][0] * o, P[i][1] + h, P[i][2] + Nn[i][1] * o];
+    let u = 0;
     for (let i = 1; i < n; i++) {
-      const ae = pts[i * 2 - 2] / 10, an = pts[i * 2 - 1] / 10, be = pts[i * 2] / 10, bn = pts[i * 2 + 1] / 10;
-      const de = be - ae, dn = bn - an, len = Math.hypot(de, dn);
-      if (len < 0.02) continue;
-      const re = (dn / len) * HW, rn = (-de / len) * HW;
-      const ha = heightAt(ae, -an), hb = heightAt(be, -bn);
-      const P = (e, nn, h) => [e, h, -nn];
-      const L0 = P(ae - re, an - rn, ha + FOOT), L1 = P(be - re, bn - rn, hb + FOOT), L2 = P(be - re, bn - rn, hb + TOP), L3 = P(ae - re, an - rn, ha + TOP);
-      const R0 = P(ae + re, an + rn, ha + FOOT), R1 = P(be + re, bn + rn, hb + FOOT), R2 = P(be + re, bn + rn, hb + TOP), R3 = P(ae + re, an + rn, ha + TOP);
-      const nx = dn / len, nz = de / len; // right normal in scene coordinates (x = E, z = -N)
-      quad(R0, R1, R2, R3, [nx, 0, nz]);
-      quad(L1, L0, L3, L2, [-nx, 0, -nz]);
-      quad(L3, R3, R2, L2, [0, 1, 0]);
+      const du = Math.hypot(P[i][0] - P[i - 1][0], P[i][2] - P[i - 1][2]);
+      const a = i - 1, b = i;
+      // top of the bed with (along, across) coordinates for the sleepers
+      const A0 = at(a, 1.45, BALLAST_TOP), A1 = at(a, -1.45, BALLAST_TOP), B0 = at(b, 1.45, BALLAST_TOP), B1 = at(b, -1.45, BALLAST_TOP);
+      tri(bed, A0, A1, B1, A0, B1, B0);
+      bedUV.push(u, 1.45, u, -1.45, u + du, -1.45, u, 1.45, u + du, -1.45, u + du, 1.45);
+      // the two slopes, a little into the ground
+      for (const sgn of [1, -1]) {
+        const At = at(a, 1.45 * sgn, BALLAST_TOP), Bt = at(b, 1.45 * sgn, BALLAST_TOP), Af = at(a, 2.1 * sgn, -0.1), Bf = at(b, 2.1 * sgn, -0.1);
+        if (sgn > 0) tri(side, Af, At, Bt, Af, Bt, Bf); else tri(side, At, Af, Bf, At, Bf, Bt);
+      }
+      // rails: head 7 cm wide, from the top of the sleepers up 17 cm
+      for (const o of [0.834, -0.834]) {
+        const h0 = BALLAST_TOP - 0.02, h1 = BALLAST_TOP + 0.17;
+        const AL = at(a, o + 0.036, h0), AR = at(a, o - 0.036, h0), BL = at(b, o + 0.036, h0), BR = at(b, o - 0.036, h0);
+        const ALt = at(a, o + 0.036, h1), ARt = at(a, o - 0.036, h1), BLt = at(b, o + 0.036, h1), BRt = at(b, o - 0.036, h1);
+        tri(rail, AL, ALt, BLt, AL, BLt, BL, AR, BR, BRt, AR, BRt, ARt, ALt, ARt, BRt, ALt, BRt, BLt);
+      }
+      u += du;
     }
   }
-  if (!pos.length) return;
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
-  railMesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: '#a7a49e', side: THREE.DoubleSide }));
-  railMesh.castShadow = true;
-  railMesh.receiveShadow = true;
+  if (!bed.length) return;
+  const mk = (pos, mat, uv) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    if (uv) g.setAttribute('aUV', new THREE.Float32BufferAttribute(uv, 2));
+    g.computeVertexNormals();
+    const m = new THREE.Mesh(g, mat);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    return m;
+  };
+  const bedMat = new THREE.MeshLambertMaterial({ color: '#ffffff' });
+  bedMat.onBeforeCompile = ballastShader;
+  railMesh = new THREE.Group();
+  railMesh.add(mk(bed, bedMat, bedUV), mk(side, new THREE.MeshLambertMaterial({ color: '#77726b' })), mk(rail, new THREE.MeshLambertMaterial({ color: '#9c9890' })));
   scene.add(railMesh);
+  invalidate(true);
+}
+
+// bridges.json: decks of road, rail and foot bridges, [x, y, dz] in dm (dz above the terrain). A deck is a slab
+// 1.1 m thick with parapets, piers where it is high enough, asphalt and white lines on road bridges.
+let bridgeGroup;
+async function loadBridges() {
+  const list = await fetch(DATA + 'bridges.json').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (!list) return;
+  const TOP = { road: '#4f5257', rail: '#6d6862', foot: '#cdc1af' };
+  const tops = { road: [], rail: [], foot: [] }, conc = [], paint = [];
+  const tri = (arr, ...v) => { for (const p of v) arr.push(...p); };
+  const quad = (arr, A, B, C, D) => tri(arr, A, B, C, A, C, D);
+  for (const b of list) {
+    const n = b.p.length / 3;
+    const { P, Nn } = trackFrame(b.p, n, (i, x, y) => heightAt(x, -y) + b.p[i * 3 + 2] / 10);
+    const at = (i, o, h) => [P[i][0] + Nn[i][0] * o, P[i][1] + h, P[i][2] + Nn[i][1] * o];
+    const H = b.h, T = 1.1, PH = b.k === 'foot' ? 1.1 : 0.9, PW = 0.25;
+    let u = 0, nextPier = 12;
+    for (let i = 1; i < n; i++) {
+      const a = i - 1, c = i, du = Math.hypot(P[c][0] - P[a][0], P[c][2] - P[a][2]);
+      quad(tops[b.k], at(a, H - PW, 0), at(a, -H + PW, 0), at(c, -H + PW, 0), at(c, H - PW, 0)); // deck
+      quad(conc, at(a, H, -T), at(a, H, 0), at(c, H, 0), at(c, H, -T)); // sides
+      quad(conc, at(a, -H, 0), at(a, -H, -T), at(c, -H, -T), at(c, -H, 0));
+      quad(conc, at(a, -H, -T), at(a, H, -T), at(c, H, -T), at(c, -H, -T)); // underside
+      for (const sg of [1, -1]) { // parapets
+        const o = H * sg, oi = (H - PW) * sg;
+        quad(conc, at(a, o, 0), at(a, o, PH), at(c, o, PH), at(c, o, 0));
+        quad(conc, at(a, oi, PH), at(a, oi, 0), at(c, oi, 0), at(c, oi, PH));
+        quad(conc, at(a, o, PH), at(a, oi, PH), at(c, oi, PH), at(c, o, PH));
+      }
+      // piers every ~22 m where the deck is more than 3 m above the ground
+      while (u + du >= nextPier && nextPier < u + du) {
+        const t = (nextPier - u) / du, cx = P[a][0] + (P[c][0] - P[a][0]) * t, cz = P[a][2] + (P[c][2] - P[a][2]) * t;
+        const top = P[a][1] + (P[c][1] - P[a][1]) * t - T, g = heightAt(cx, cz) - 0.5;
+        if (top - g > 3 && nextPier > 8) {
+          const nx = Nn[a][0], nz = Nn[a][1], tx = -nz, tz = nx, w = H * 0.7, d = 0.6;
+          const C = (ox, oz, y) => [cx + nx * ox + tx * oz, y, cz + nz * ox + tz * oz];
+          quad(conc, C(-w, -d, g), C(w, -d, g), C(w, -d, top), C(-w, -d, top));
+          quad(conc, C(w, d, g), C(-w, d, g), C(-w, d, top), C(w, d, top));
+          quad(conc, C(w, -d, g), C(w, d, g), C(w, d, top), C(w, -d, top));
+          quad(conc, C(-w, d, g), C(-w, -d, g), C(-w, -d, top), C(-w, d, top));
+        }
+        nextPier += 22;
+      }
+      // white lines on road decks: edges solid, lanes dashed (3 m every 7.5 m)
+      if (b.k === 'road') {
+        const cw = H - PW - 0.75, line = (o, s0, s1) => {
+          const ta = (s0 - u) / du, tb = (s1 - u) / du;
+          const L = (t, oo) => { const A = at(a, oo, 0.03), B = at(c, oo, 0.03); return [A[0] + (B[0] - A[0]) * t, A[1] + (B[1] - A[1]) * t, A[2] + (B[2] - A[2]) * t]; };
+          quad(paint, L(ta, o + 0.075), L(ta, o - 0.075), L(tb, o - 0.075), L(tb, o + 0.075));
+        };
+        line(cw, u, u + du); line(-cw, u, u + du);
+        const offs = [];
+        if (b.o) for (let k = 1; k < b.l; k++) offs.push(-cw + (2 * cw * k) / b.l);
+        else { offs.push(0); for (let k = 1; k < b.l / 2; k++) { offs.push((2 * cw * k) / b.l); offs.push((-2 * cw * k) / b.l); } }
+        for (const o of offs) for (let s0 = Math.ceil(u / 7.5) * 7.5; s0 < u + du; s0 += 7.5) line(o, s0, Math.min(u + du, s0 + 3));
+      }
+      u += du;
+    }
+  }
+  bridgeGroup = new THREE.Group();
+  const mk = (pos, color) => {
+    if (!pos.length) return;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.computeVertexNormals();
+    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide }));
+    m.castShadow = true;
+    m.receiveShadow = true;
+    bridgeGroup.add(m);
+  };
+  for (const k of Object.keys(tops)) mk(tops[k], TOP[k]);
+  mk(conc, '#c9c4ba');
+  mk(paint, '#ecebe5');
+  scene.add(bridgeGroup);
   invalidate(true);
 }
 
@@ -1487,6 +1617,7 @@ function loop(t) {
     setupTiles();
     loadKerbs().catch((e) => console.warn('kerbs', e));
     loadRails().catch((e) => console.warn('rails', e));
+    loadBridges().catch((e) => console.warn('bridges', e));
     setupUI();
     setupPicking();
     setupNav();

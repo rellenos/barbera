@@ -106,7 +106,7 @@ button { font: inherit; color: inherit; }
 /* ---------- loader ---------- */
 #loader { position: fixed; inset: 0; background: var(--bg); display: grid; place-content: center; justify-items: center; gap: 12px; transition: opacity .5s; z-index: 10; }
 #loader.done { opacity: 0; pointer-events: none; }
-.ld-mark { font-family: var(--font-display); font-weight: 700; font-size: 48px; color: #1b1d21; }
+.ld-mark { font-family: var(--font-display); font-weight: 700; font-size: 48px; color: #1b1d21; text-align: center; line-height: 1; }
 .ld-mark span { color: #c8102e; }
 .ld-text { color: #646a74; }
 .ld-bar { width: 200px; height: 4px; background: rgba(0, 0, 0, .1); border-radius: 2px; overflow: hidden; }
