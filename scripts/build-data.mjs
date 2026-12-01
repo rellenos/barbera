@@ -472,7 +472,7 @@ const lowVeg = (x, y) => {
   return lidar.ndvi[i] >= vegNdvi && hgt < 1.5;
 };
 const roadLines = mtm.roads;
-const { meshes: ground, classAt } = buildGround(frame, {
+const { meshes: ground, classAt, kerbs: groundKerbs } = buildGround(frame, {
   municipality: boundaryUtm.map((poly) => poly.map((r) => { const o = []; for (let i = 0; i < r.length; i += 2) o.push([r[i], r[i + 1]]); return o; })),
   blocks: mtmPolys(mtm.builtPolys, /^U_ILLA/),
   parcels,
@@ -490,7 +490,8 @@ const { meshes: ground, classAt } = buildGround(frame, {
 // lines: kerbs, road markings, crossings (dm relative to the origin), only inside the municipality
 const inside = (line) => line.every(([x, y]) => inMuni(x, y));
 const relLine = (line) => line.flatMap(([x, y]) => rel(x, y));
-const kerbs = mtmLines(roadLines, /^C_(VORERA|VORAL)$/).filter(inside).map(relLine);
+// kerbs from the outline of the carriageway (the MTM kerb lines are only used as barriers for the classification)
+const kerbs = groundKerbs.filter(inside).map(relLine);
 const paint = mtmLines(roadLines, /^C_LINIA_PINTURA$/).filter(inside).map(relLine);
 const crossings = pairCrossings(mtmLines(roadLines, /^C_PAS_VIANANTS$/).filter(inside)).map((q) => q.flatMap(([x, y]) => rel(x, y)));
 log(`  ${kerbs.length} kerb lines, ${paint.length} road markings, ${crossings.length} crossings`);

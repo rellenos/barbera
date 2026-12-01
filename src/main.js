@@ -640,7 +640,7 @@ async function loadGroundModel() {
 
   // white paint: zebra crossings (bars every metre between the two MTM lines) and road markings
   const wp = [];
-  const yPaint = GROUND_Y + 0.02;
+  const yPaint = GROUND_Y + 0.03;
   const quad = (p) => { // p: 4 [x, z]
     const h = p.map(([x, z]) => heightAt(x, z) + yPaint);
     wp.push(p[0][0], h[0], p[0][1], p[1][0], h[1], p[1][1], p[2][0], h[2], p[2][1], p[0][0], h[0], p[0][1], p[2][0], h[2], p[2][1], p[3][0], h[3], p[3][1]);
@@ -666,8 +666,13 @@ async function loadGroundModel() {
   }
   const pg = new THREE.BufferGeometry();
   pg.setAttribute('position', new THREE.Float32BufferAttribute(wp, 3));
-  pg.computeVertexNormals();
-  const paintMesh = new THREE.Mesh(pg, new THREE.MeshLambertMaterial({ color: '#f1efe9', side: THREE.DoubleSide }));
+  pg.setAttribute('normal', new THREE.Float32BufferAttribute(new Float32Array(wp.length).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
+  // the ground layers are pulled towards the camera with polygon offsets; the paint must win over all of them
+  // at any viewing angle, so it gets a larger offset on top of its 3 cm lift
+  const paintMesh = new THREE.Mesh(pg, new THREE.MeshLambertMaterial({
+    color: '#f1efe9', side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -8, polygonOffsetUnits: -32,
+  }));
+  paintMesh.renderOrder = 8;
   paintMesh.receiveShadow = true;
   detailGroup.add(paintMesh);
   scene.add(detailGroup);

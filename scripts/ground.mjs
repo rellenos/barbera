@@ -308,6 +308,33 @@ export function buildGround(frame, src, veg, log) {
   const win = new Uint8Array((N + 2) * (N + 2));
   const at = (r, c) => (r < 0 || c < 0 || r >= h || c >= w ? 0 : cls[r * w + c]);
   const onEdge = (p) => Math.abs(p[0] - 1) < 1e-6 || Math.abs(p[0] - (n + 1)) < 1e-6 || Math.abs(p[1] - 1) < 1e-6 || Math.abs(p[1] - (n + 1)) < 1e-6;
+  // Kerbs follow the outline of the carriageway wherever pavement, green or a pitch lies on the other side
+  // (so they always sit exactly on the edge of the asphalt). Segments along a tile border are not edges.
+  const kerbs = [];
+  const sameBorder = (a, b) => [0, 1].some((k) => [1, n + 1].some((v) => Math.abs(a[k] - v) < 1e-6 && Math.abs(b[k] - v) < 1e-6));
+  const classAtM = (x, y) => { const c = Math.floor(colOf(g, x)), r = Math.floor(rowOf(g, y)); return c < 0 || r < 0 || c >= w || r >= h ? 0 : cls[r * w + c]; };
+  const isKerb = (a, b) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+    if (len < 1e-6) return false;
+    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, nx = -dy / len * 0.8, ny = dx / len * 0.8;
+    const c1 = classAtM(mx + nx, my + ny), c2 = classAtM(mx - nx, my - ny);
+    const side = (c) => c === PAVE || c === GREEN || c === PITCH;
+    return (c1 === ROAD && side(c2)) || (c2 === ROAD && side(c1));
+  };
+  function kerbRuns(ptsM, ptsG, outRuns) {
+    const m = ptsM.length;
+    const keep = ptsM.map((p, i) => !sameBorder(ptsG[i], ptsG[(i + 1) % m]) && isKerb(p, ptsM[(i + 1) % m]));
+    if (!keep.some(Boolean)) return;
+    // start after a gap so runs that wrap around the ring stay in one piece
+    let start = keep.findIndex((k) => !k);
+    if (start < 0) { outRuns.push([...ptsM, ptsM[0]]); return; }
+    let run = null;
+    for (let k = 1; k <= m; k++) {
+      const i = (start + k) % m;
+      if (keep[i]) { run ||= [ptsM[i]]; run.push(ptsM[(i + 1) % m]); } else if (run) { outRuns.push(run); run = null; }
+    }
+    if (run) outRuns.push(run);
+  }
   for (let tr = 0; tr * n < h; tr++) for (let tc = 0; tc * n < w; tc++) {
     // window of classes: tile plus two cells around (one for the overlap, one for the blur)
     const r0 = tr * n - 2, c0 = tc * n - 2;
@@ -335,10 +362,12 @@ export function buildGround(frame, src, veg, log) {
           if (r.length >= 3) rings.push(r);
         }
         if (!rings.length) continue;
+        const toM = ([gx, gy]) => [frame.minE + (c0 + 1 + gx) * RES, frame.maxN - (r0 + 1 + gy) * RES];
+        if (name === 'road') for (const r of rings) kerbRuns(r.map(toM), r, kerbs);
         const flat = [], holes = [];
         for (const r of rings) {
           if (flat.length) holes.push(flat.length / 2);
-          for (const [gx, gy] of r) flat.push(frame.minE + (c0 + 1 + gx) * RES, frame.maxN - (r0 + 1 + gy) * RES);
+          for (const p of r) flat.push(...toM(p));
         }
         const tri = earcut(flat, holes);
         const base = o.pos.length / 2;
@@ -352,5 +381,6 @@ export function buildGround(frame, src, veg, log) {
     const c = Math.floor(colOf(g, x)), r = Math.floor(rowOf(g, y));
     return c < 0 || r < 0 || c >= w || r >= h ? 0 : cls[r * w + c];
   };
-  return { meshes: out, classAt };
+  log(`  ${kerbs.length} kerb runs along the carriageway`);
+  return { meshes: out, classAt, kerbs };
 }
