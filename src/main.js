@@ -146,17 +146,30 @@ function buildTerrain() {
     uv[i * 2] = sc / (nx - 1);
     uv[i * 2 + 1] = 1 - sr / (ny - 1);
   }
-  const idx = new Uint32Array((mx - 1) * (my - 1) * 6);
-  let k = 0;
+  // only cells near the municipality: a vertex counts if it is inside, and a cell is kept if any vertex
+  // around it (one step further) is inside; the exact edge is cut by the texture's alpha
+  const inside = new Uint8Array(mx * my);
+  for (let r = 0; r < my; r++) for (let c = 0; c < mx; c++) {
+    const i = r * mx + c;
+    inside[i] = inMuni(pos[i * 3], -pos[i * 3 + 2]) ? 1 : 0;
+  }
+  const near = (c, r) => {
+    for (let dr = -1; dr <= 2; dr++) for (let dc = -1; dc <= 2; dc++) {
+      const cc = c + dc, rr = r + dr;
+      if (cc >= 0 && rr >= 0 && cc < mx && rr < my && inside[rr * mx + cc]) return true;
+    }
+    return false;
+  };
+  const idx = [];
   for (let r = 0; r < my - 1; r++) for (let c = 0; c < mx - 1; c++) {
+    if (!near(c, r)) continue;
     const a = r * mx + c, b = a + 1, d = a + mx, e = d + 1;
-    idx[k++] = a; idx[k++] = d; idx[k++] = b;
-    idx[k++] = b; idx[k++] = d; idx[k++] = e;
+    idx.push(a, d, b, b, d, e);
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.setIndex(idx);
   g.computeVertexNormals();
 
   groundCanvas = document.createElement('canvas');
@@ -170,17 +183,89 @@ function buildTerrain() {
   groundTex = new THREE.CanvasTexture(groundCanvas);
   groundTex.colorSpace = THREE.SRGBColorSpace;
   groundTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
-  const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ map: groundTex }));
+  // the ground texture is transparent outside the municipality: alphaTest cuts the terrain along the boundary
+  const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ map: groundTex, alphaTest: 0.5 }));
   mesh.receiveShadow = true;
   scene.add(mesh);
 
-  heightAt = (x, z) => { // bilinear on the mesh grid
-    const fc = (x - x0) / cell, fr = (z - zN) / cell;
-    const c = Math.max(0, Math.min(nx - 2, Math.floor(fc))), r = Math.max(0, Math.min(ny - 2, Math.floor(fr)));
+  heightAt = (x, z) => { // bilinear on the mesh grid (20 m, like the mesh)
+    const step = cell * S;
+    const fc = (x - x0) / step, fr = (z - zN) / step;
+    const c = Math.max(0, Math.min(mx - 2, Math.floor(fc))), r = Math.max(0, Math.min(my - 2, Math.floor(fr)));
     const tx = Math.min(1, Math.max(0, fc - c)), ty = Math.min(1, Math.max(0, fr - r));
-    const h = (cc, rr) => terrain[rr * nx + cc] / 100;
+    const h = (cc, rr) => pos[(rr * mx + cc) * 3 + 1];
     return (h(c, r) * (1 - tx) + h(c + 1, r) * tx) * (1 - ty) + (h(c, r + 1) * (1 - tx) + h(c + 1, r + 1) * tx) * ty;
   };
+  buildPlinth();
+}
+
+// ---------- the municipality as a model on a plinth ----------
+const ringsM = () => meta.boundary.map((poly) => poly.map((r) => {
+  const out = [];
+  for (let i = 0; i < r.length; i += 2) out.push(r[i] / 10, r[i + 1] / 10);
+  return out;
+}));
+let boundaryM; // [[outer, ...holes], ...] flat [E, N, ...] in metres from the origin
+function pointInRing(x, y, r) {
+  let c = false;
+  for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
+    const yi = r[i + 1], yj = r[j + 1];
+    if ((yi > y) !== (yj > y) && x < ((r[j] - r[i]) * (y - yi)) / (yj - yi) + r[i]) c = !c;
+  }
+  return c;
+}
+function inMuni(x, y) {
+  boundaryM ||= ringsM();
+  return boundaryM.some((p) => pointInRing(x, y, p[0]) && !p.slice(1).some((h) => pointInRing(x, y, h)));
+}
+const PLINTH_BOTTOM = -16;
+function buildPlinth() {
+  boundaryM ||= ringsM();
+  const pos = [], nrm = [], col = [];
+  const top = new THREE.Color('#9c8467'), mid = new THREE.Color('#7d6852'), bot = new THREE.Color('#5d4e40');
+  const lip = new THREE.Color('#6f7d4f');
+  const v2 = (x, y) => new THREE.Vector2(x, y);
+  for (const poly of boundaryM) poly.forEach((flat, k) => {
+    // densify every 8 m so the top edge follows the terrain
+    let pts = [];
+    const n = flat.length / 2;
+    for (let i = 0; i < n; i++) {
+      const ax = flat[i * 2], ay = flat[i * 2 + 1], bx = flat[((i + 1) % n) * 2], by = flat[((i + 1) % n) * 2 + 1];
+      const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / 8));
+      for (let s = 0; s < steps; s++) pts.push(v2(ax + (bx - ax) * s / steps, ay + (by - ay) * s / steps));
+    }
+    const cw = THREE.ShapeUtils.isClockWise(pts);
+    if ((k === 0 && cw) || (k > 0 && !cw)) pts = pts.reverse();
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      const dE = b.x - a.x, dN = b.y - a.y, len = Math.hypot(dE, dN) || 1;
+      const nx = dN / len, nz = dE / len;
+      const ya = heightAt(a.x, -a.y) + 0.3, yb = heightAt(b.x, -b.y) + 0.3;
+      // a thin grass lip, then the soil getting darker downwards
+      const bands = [[ya, yb, lip, lip], [ya - 0.8, yb - 0.8, top, top], [PLINTH_BOTTOM + 6, PLINTH_BOTTOM + 6, mid, mid], [PLINTH_BOTTOM, PLINTH_BOTTOM, bot, bot]];
+      for (let j = 0; j < bands.length - 1; j++) {
+        const [a1, b1, c1] = bands[j], [a2, b2, c2] = bands[j + 1];
+        const ca = j === 0 ? lip : c1;
+        pos.push(a.x, a2, -a.y, b.x, b2, -b.y, b.x, b1, -b.y, a.x, a2, -a.y, b.x, b1, -b.y, a.x, a1, -a.y);
+        for (const c of [c2, c2, ca, c2, ca, ca]) col.push(c.r, c.g, c.b);
+        for (let m = 0; m < 6; m++) nrm.push(nx, 0, nz);
+      }
+    }
+  });
+  // underside
+  for (const poly of boundaryM) {
+    const toV = (flat) => { const o = []; for (let i = 0; i < flat.length; i += 2) o.push(v2(flat[i], flat[i + 1])); return o; };
+    const outer = toV(poly[0]), holes = poly.slice(1).map(toV);
+    const all = outer.concat(...holes);
+    for (const t of THREE.ShapeUtils.triangulateShape(outer, holes)) for (const k of t) {
+      pos.push(all[k].x, PLINTH_BOTTOM, -all[k].y); nrm.push(0, -1, 0); col.push(bot.r, bot.g, bot.b);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  scene.add(new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })));
 }
 
 // ---------- ground texture ----------
@@ -216,6 +301,12 @@ function drawGround() {
     ctx.setLineDash([]);
   };
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  // everything is drawn only inside the municipality; outside stays transparent (cut by alphaTest)
+  ctx.clearRect(0, 0, groundCanvas.width, groundCanvas.height);
+  ctx.save();
+  ctx.beginPath();
+  for (const poly of meta.boundary) for (const r of poly) pathRing(r);
+  ctx.clip('evenodd');
   ctx.fillStyle = GROUND.base;
   ctx.fillRect(0, 0, groundCanvas.width, groundCanvas.height);
 
@@ -247,19 +338,7 @@ function drawGround() {
     stroke((o) => o.k === 'rail' && !o.t, 1.4, '#e9e4dc', [6, 6]);
   }
 
-  // dim everything outside the municipality and draw its limit
-  ctx.beginPath();
-  ctx.rect(0, 0, groundCanvas.width, groundCanvas.height);
-  for (const poly of meta.boundary) for (const r of poly) pathRing(r);
-  ctx.fillStyle = GROUND.outside;
-  ctx.fill('evenodd');
-  ctx.beginPath();
-  for (const poly of meta.boundary) pathRing(poly[0]);
-  ctx.lineWidth = Math.max(1.5, 3 * s);
-  ctx.strokeStyle = 'rgba(200,16,46,.75)';
-  ctx.setLineDash([10 * s, 7 * s]);
-  ctx.stroke();
-  ctx.setLineDash([]);
+  ctx.restore();
   groundTex.needsUpdate = true;
   invalidate();
 }

@@ -30,7 +30,10 @@ const WCS_COVERAGE = 'icc:met';
 const AMB_URL = 'https://geoportal.amb.cat/geoserveis/rest/services/qualificacio_refos/MapServer';
 const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
 
-const MARGIN = 500; // m of context around the municipality
+// Downloads cover the municipality plus SOURCE_MARGIN (cached in data/raw); the scene itself is the municipality
+// plus SCENE_MARGIN, cut along the municipal boundary in the viewer (a model on a plinth).
+const SOURCE_MARGIN = 500;
+const SCENE_MARGIN = 60;
 const DEM_CELL = 5; // m, source grid
 const MESH_CELL = 10; // m, terrain mesh grid sent to the browser
 
@@ -141,25 +144,28 @@ const muni = munis.features.find((f) => f.properties.CODIMUNI.startsWith(MUNI_CO
 const polysLL = muni.geometry.type === 'Polygon' ? [muni.geometry.coordinates] : muni.geometry.coordinates;
 const boundaryUtm = polysLL.map((poly) => poly.map((ring) => ring.flatMap(([lon, lat]) => toUtm(lon, lat))));
 const bb = bboxOf(boundaryUtm.flat());
-const frame = {
-  minE: Math.floor((bb[0] - MARGIN) / 100) * 100,
-  minN: Math.floor((bb[1] - MARGIN) / 100) * 100,
-  maxE: Math.ceil((bb[2] + MARGIN) / 100) * 100,
-  maxN: Math.ceil((bb[3] + MARGIN) / 100) * 100,
-};
+const frameAround = (m, step) => ({
+  minE: Math.floor((bb[0] - m) / step) * step,
+  minN: Math.floor((bb[1] - m) / step) * step,
+  maxE: Math.ceil((bb[2] + m) / step) * step,
+  maxN: Math.ceil((bb[3] + m) / step) * step,
+});
+const srcFrame = frameAround(SOURCE_MARGIN, 100); // what the raw downloads cover
+const frame = frameAround(SCENE_MARGIN, 20); // the scene
 frame.E0 = Math.round((frame.minE + frame.maxE) / 2);
 frame.N0 = Math.round((frame.minN + frame.maxN) / 2);
 const inFrame = (x, y) => x >= frame.minE && x <= frame.maxE && y >= frame.minN && y <= frame.maxN;
+const inMuni = (x, y) => boundaryUtm.some((rings) => pointInPoly(x, y, rings));
 const rel = (x, y) => [dm(x - frame.E0), dm(y - frame.N0)];
 const relRing = (r) => { const o = []; for (let i = 0; i < r.length; i += 2) o.push(...rel(r[i], r[i + 1])); return o; };
 log('  frame', frame, ((frame.maxE - frame.minE) / 1000).toFixed(1) + ' x ' + ((frame.maxN - frame.minN) / 1000).toFixed(1) + ' km');
 
 // ---------- 2. terrain (ICGC 5 m) ----------
 log('Terrain (ICGC MET 5 m, WCS)');
-const nx = (frame.maxE - frame.minE) / DEM_CELL, ny = (frame.maxN - frame.minN) / DEM_CELL;
+const nx = (srcFrame.maxE - srcFrame.minE) / DEM_CELL, ny = (srcFrame.maxN - srcFrame.minN) / DEM_CELL;
 const demFile = path.join(RAW, 'met5.asc');
 await download(`${WCS_URL}?SERVICE=WCS&VERSION=1.0.0&REQUEST=GetCoverage&COVERAGE=${WCS_COVERAGE}&CRS=EPSG:25831`
-  + `&BBOX=${frame.minE},${frame.minN},${frame.maxE},${frame.maxN}&WIDTH=${nx}&HEIGHT=${ny}&FORMAT=ARCGRID`, demFile);
+  + `&BBOX=${srcFrame.minE},${srcFrame.minN},${srcFrame.maxE},${srcFrame.maxN}&WIDTH=${nx}&HEIGHT=${ny}&FORMAT=ARCGRID`, demFile);
 const dem = (() => {
   const txt = fs.readFileSync(demFile, 'utf8');
   if (!txt.startsWith('NCOLS')) throw new Error('terrain: unexpected response ' + txt.slice(0, 200));
@@ -201,7 +207,7 @@ async function ambLayer(layer, fields, file) {
   if (!REFRESH && fs.existsSync(cache)) return JSON.parse(fs.readFileSync(cache, 'utf8'));
   const out = [];
   for (let offset = 0; ; offset += 1000) {
-    const url = `${AMB_URL}/${layer}/query?where=1%3D1&geometry=${frame.minE},${frame.minN},${frame.maxE},${frame.maxN}`
+    const url = `${AMB_URL}/${layer}/query?where=1%3D1&geometry=${srcFrame.minE},${srcFrame.minN},${srcFrame.maxE},${srcFrame.maxN}`
       + `&geometryType=esriGeometryEnvelope&inSR=25831&outSR=25831&spatialRel=esriSpatialRelIntersects`
       + `&outFields=${fields}&returnGeometry=true&orderByFields=OBJECTID&resultOffset=${offset}&resultRecordCount=1000&f=json`;
     const res = await fetch(url, { headers: { 'User-Agent': UA } });
@@ -304,7 +310,7 @@ log(`  ${buildings.length} buildings, ${parts.length} parts (${skipped} skipped)
 
 // ---------- 4b. LiDAR: real roof heights and shapes, trees ----------
 log('LiDAR (ICGC, AMB flight 2022) and infrared orthophoto');
-const lidar = await loadLidar(frame, RAW, log);
+const lidar = await loadLidar(srcFrame, RAW, log);
 const roofKinds = [0, 0, 0, 0];
 parts.forEach((p, i) => {
   const fit = fitPart(partRings[i], lidar);
@@ -322,7 +328,8 @@ const bmask = new Uint8Array(lidar.g.w * lidar.g.h);
 for (const rings of partRings) for (const i of cellsInPolygon(rings, lidar.g)) {
   bmask[i] = 1; bmask[i - 1] = 1; bmask[i + 1] = 1; bmask[i - lidar.g.w] = 1; bmask[i + lidar.g.w] = 1;
 }
-const trees = detectTrees(lidar, bmask, log);
+const trees = detectTrees(lidar, bmask, log).filter(([x, y]) => inMuni(x, y));
+log(`  ${trees.length} inside the municipality`);
 const treeBuf = new Float32Array(trees.length * 5);
 trees.forEach(([x, y, z, h, r], i) => {
   treeBuf.set([x - frame.E0, y - frame.N0, (Number.isFinite(z) ? z : demAt(x, y)) - base, h, r], i * 5);
@@ -331,7 +338,7 @@ fs.writeFileSync(path.join(OUT, 'trees.bin'), Buffer.from(treeBuf.buffer));
 
 // ---------- 5. OSM context ----------
 log('OSM (Overpass)');
-const corners = [[frame.minE, frame.minN], [frame.maxE, frame.maxN], [frame.minE, frame.maxN], [frame.maxE, frame.minN]]
+const corners = [[srcFrame.minE, srcFrame.minN], [srcFrame.maxE, srcFrame.maxN], [srcFrame.minE, srcFrame.maxN], [srcFrame.maxE, srcFrame.minN]]
   .map(([x, y]) => fromUtm(x, y));
 const south = Math.min(...corners.map((c) => c[1])), north = Math.max(...corners.map((c) => c[1]));
 const west = Math.min(...corners.map((c) => c[0])), east = Math.max(...corners.map((c) => c[0]));
@@ -416,6 +423,13 @@ const meta = {
 };
 fs.writeFileSync(path.join(OUT, 'meta.json'), JSON.stringify(meta));
 fs.writeFileSync(path.join(OUT, 'buildings.json'), JSON.stringify({ b: buildings, p: parts }));
-fs.writeFileSync(path.join(OUT, 'zones.json'), JSON.stringify(zonePolys.map((p) => ({ z: p.z, r: p.rings.map(relRing) }))));
-fs.writeFileSync(path.join(OUT, 'osm.json'), JSON.stringify(osmOut));
+// only what touches the scene (coordinates already relative, in dm)
+const fx0 = dm(frame.minE - frame.E0), fx1 = dm(frame.maxE - frame.E0), fy0 = dm(frame.minN - frame.N0), fy1 = dm(frame.maxN - frame.N0);
+const touches = (flat) => {
+  let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
+  for (let i = 0; i < flat.length; i += 2) { a = Math.min(a, flat[i]); c = Math.max(c, flat[i]); b = Math.min(b, flat[i + 1]); d = Math.max(d, flat[i + 1]); }
+  return c >= fx0 && a <= fx1 && d >= fy0 && b <= fy1;
+};
+fs.writeFileSync(path.join(OUT, 'zones.json'), JSON.stringify(zonePolys.map((p) => ({ z: p.z, r: p.rings.map(relRing) })).filter((p) => touches(p.r[0]))));
+fs.writeFileSync(path.join(OUT, 'osm.json'), JSON.stringify(osmOut.filter((o) => touches(o.l || o.r[0]))));
 for (const f of fs.readdirSync(OUT)) log('  ', f, (fs.statSync(path.join(OUT, f)).size / 1024).toFixed(0) + ' KB');

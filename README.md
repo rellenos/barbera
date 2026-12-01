@@ -10,6 +10,12 @@ Barberà del Vallès en 3D, construïda amb dades obertes. Eina no oficial.
 - **Carrers, verd, aigua i tren**: © OpenStreetMap (Overpass).
 - **Límit municipal**: ICGC, divisions administratives 1:5.000.
 
+## Maqueta
+
+Només es modela el terme municipal: el terreny es retalla pel límit (la textura del terra és transparent fora i
+`alphaTest` el talla) i s'assenta sobre un sòcol, com una maqueta. Les descàrregues cobreixen el terme més 500 m
+(memòria cau a `data/raw`); l'escena, el terme més 60 m. Arbres, carrers i zones només dins del terme.
+
 ## Modes
 
 - Color dels edificis per **ús**, **antiguitat**, **plantes** o **potencial** (plantes permeses pel planejament menys les construïdes).
