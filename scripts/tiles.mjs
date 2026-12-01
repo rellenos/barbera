@@ -1,5 +1,6 @@
 // Ground image tiles: a pyramid of 512 px indexed PNGs rendered from the surface raster (scripts/ground.mjs),
-// with zebra crossings, road markings and kerbs painted in at the finest levels.
+// with zebra crossings and road markings painted in at the finest levels, and anti-aliased edges
+// (each tile has its own palette of up to 255 colours: the class colours plus the blends along the edges).
 //   level z covers ROOT / 2^z metres per tile; z = MAX_Z is 128 m = 0.25 m per pixel
 //   tile (x, y) at level z: east from frame.minE + x * S, south from frame.maxN - y * S
 //   files: public/tiles/<z>/<x>_<y>.png; tiles that are entirely outside the municipality are not written
@@ -62,11 +63,15 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
   const { w, h, res } = grid;
   const at = (c, r) => (c < 0 || r < 0 || c >= w || r >= h ? 0 : surface[r * w + c]);
   const W = frame.maxE - frame.minE, H = frame.maxN - frame.minN;
-  const M = 1; // margin pixels for the kerb pass
-  const B = TILE_PX + 2 * M;
-  const buf = new Uint8Array(B * B), out = new Uint8Array(TILE_PX * TILE_PX);
+  const N = TILE_PX, N2 = N * 2;
+  const rgb = new Float32Array(N * N * 3), cov = new Uint8Array(N2 * N2), out = new Uint8Array(N * N);
   const votes = new Float32Array(32);
-  const isSide = (v) => v === SURFACE.pavement || v === SURFACE.green || v === SURFACE.pitch || v === SURFACE.plaza;
+  const SIGMA = 0.7; // cells (0.35 m) of smoothing for the class edges at the fine levels
+  const G = 1 / (2 * SIGMA * SIGMA);
+  const wx = new Float64Array(4), wy = new Float64Array(4), seen = new Uint32Array(32), touched = new Uint8Array(16);
+  let stamp = 1;
+  const COL = PALETTE.map((hex) => [1, 3, 5].map((k) => parseInt(hex.slice(k, k + 2), 16)));
+  const q8 = (x) => Math.round(Math.max(0, Math.min(1, x)) * 8) / 8; // blends in eighths keep the palette small
   // stripes of the crossings: bars 0.5 m wide every metre between the two lines
   const stripes = [];
   for (const [a, b, c, d] of vec.crossings) {
@@ -86,67 +91,105 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
   const manifest = [];
   let bytes = 0;
   for (let z = 0; z <= MAX_Z; z++) {
-    const S = ROOT / 2 ** z, p = S / TILE_PX;
+    const S = ROOT / 2 ** z, p = S / N;
     const nx = Math.ceil(W / S), ny = Math.ceil(H / S);
     const k = p <= res ? 0 : Math.min(8, Math.ceil(p / res)); // samples per axis for coarse levels
+    const pxPerSigma = SIGMA * 1.2533 * (res / p); // distance to the edge in pixels per unit of vote difference
     for (let ty = 0; ty < ny; ty++) for (let tx = 0; tx < nx; tx++) {
       const e0 = frame.minE + tx * S, n0 = frame.maxN - ty * S; // north-west corner
       let any = false;
-      for (let py = 0; py < B; py++) for (let px = 0; px < B; px++) {
-        const E = e0 + (px - M + 0.5) * p, N = n0 - (py - M + 0.5) * p;
-        let v;
-        if (!k) {
-          // bilinear vote of the four nearest cells: smooth edges below the 0.5 m cell size
-          const gc = (E - grid.minE) / res - 0.5, gr = (grid.maxN - N) / res - 0.5;
-          const c0 = Math.floor(gc), r0 = Math.floor(gr), fx = gc - c0, fy = gr - r0;
-          const a00 = at(c0, r0), a10 = at(c0 + 1, r0), a01 = at(c0, r0 + 1), a11 = at(c0 + 1, r0 + 1);
-          votes[a00] = 0; votes[a10] = 0; votes[a01] = 0; votes[a11] = 0;
-          votes[a00] += (1 - fx) * (1 - fy); votes[a10] += fx * (1 - fy); votes[a01] += (1 - fx) * fy; votes[a11] += fx * fy;
-          v = a00;
-          for (const c of [a10, a01, a11]) if (votes[c] > votes[v]) v = c;
-        } else {
-          // majority over k x k samples of the pixel footprint
-          votes.fill(0);
-          let best = 0;
-          for (let sy = 0; sy < k; sy++) for (let sx = 0; sx < k; sx++) {
-            const ee = e0 + (px - M + (sx + 0.5) / k) * p, nn = n0 - (py - M + (sy + 0.5) / k) * p;
-            const c = at(Math.floor((ee - grid.minE) / res), Math.floor((grid.maxN - nn) / res));
-            votes[c]++;
-            if (votes[c] > votes[best]) best = c;
-          }
-          v = best;
-        }
-        buf[py * B + px] = v;
-        if (v) any = true;
-      }
-      if (!any) continue;
-      const toPx = ([E, N]) => [(E - e0) / p + M, (n0 - N) / p + M];
+      // paint coverage (2x2 subpixels) at the fine levels
+      let paintHere = false;
       if (p <= res) {
-        const tb = [e0 - M * p, n0 - S - M * p, e0 + S + M * p, n0 + M * p];
+        const tb = [e0, n0 - S, e0 + S, n0];
         const hit = (b) => b[2] >= tb[0] && b[0] <= tb[2] && b[3] >= tb[1] && b[1] <= tb[3];
-        const paintRoad = (i) => { if (buf[i] === SURFACE.road) buf[i] = SURFACE.paint; };
-        stripes.forEach((q, i) => { if (hit(stripeBoxes[i])) fillPoly(buf, B, B, q, toPx, paintRoad); });
-        const half = Math.max(0.08, p * 0.55);
+        const toPx2 = ([E, Nn]) => [(E - e0) / (p / 2), (n0 - Nn) / (p / 2)];
+        const set = (i) => { cov[i] = 1; paintHere = true; };
+        cov.fill(0);
+        stripes.forEach((q, i) => { if (hit(stripeBoxes[i])) fillPoly(cov, N2, N2, q, toPx2, set); });
+        const half = 0.08;
         paintSegs.forEach(([a, b], i) => {
           if (!hit(paintBoxes[i])) return;
           const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy) || 1, nx2 = -dy / len * half, ny2 = dx / len * half;
-          fillPoly(buf, B, B, [[a[0] + nx2, a[1] + ny2], [b[0] + nx2, b[1] + ny2], [b[0] - nx2, b[1] - ny2], [a[0] - nx2, a[1] - ny2]], toPx, paintRoad);
+          fillPoly(cov, N2, N2, [[a[0] + nx2, a[1] + ny2], [b[0] + nx2, b[1] + ny2], [b[0] - nx2, b[1] - ny2], [a[0] - nx2, a[1] - ny2]], toPx2, set);
         });
       }
-      // kerbs at the finest level: a light stone line on the pavement side, a dark line on the road side
-      for (let py = 0; py < TILE_PX; py++) for (let px = 0; px < TILE_PX; px++) {
-        const i = (py + M) * B + px + M;
-        let v = buf[i];
-        if (z === MAX_Z && (v === SURFACE.road || isSide(v))) {
-          const nb = [buf[i - 1], buf[i + 1], buf[i - B], buf[i + B]];
-          if (isSide(v) && nb.some((u) => u === SURFACE.road || u === SURFACE.paint)) v = SURFACE.kerb;
-          else if (v === SURFACE.road && nb.some(isSide)) v = SURFACE.kerbShadow;
+      for (let py = 0; py < N; py++) for (let px = 0; px < N; px++) {
+        const E = e0 + (px + 0.5) * p, Nn = n0 - (py + 0.5) * p;
+        // the two strongest classes around the pixel and how far the pixel is from the edge between them
+        let A = 0, Bc = 0, wA = 0, wB = 0;
+        if (!k) {
+          // Gaussian vote of the 4x4 nearest cells, weighted by their distance to the exact pixel position:
+          // the contour of a blurred class field, so edges come out straight or round, not in 0.5 m steps
+          const gc = (E - grid.minE) / res - 0.5, gr = (grid.maxN - Nn) / res - 0.5;
+          const c0 = Math.floor(gc) - 1, r0 = Math.floor(gr) - 1;
+          for (let t = 0; t < 4; t++) { wx[t] = Math.exp(-((c0 + t - gc) ** 2) * G); wy[t] = Math.exp(-((r0 + t - gr) ** 2) * G); }
+          let n = 0;
+          for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
+            const c = at(c0 + i, r0 + j);
+            if (seen[c] !== stamp) { seen[c] = stamp; votes[c] = 0; touched[n++] = c; }
+            votes[c] += wx[i] * wy[j];
+          }
+          for (let t = 0; t < n; t++) {
+            const c = touched[t], v = votes[c];
+            if (v > wA) { Bc = A; wB = wA; A = c; wA = v; } else if (v > wB) { Bc = c; wB = v; }
+          }
+          stamp++;
+        } else {
+          // coarse levels: majority over k x k samples of the pixel footprint
+          votes.fill(0);
+          for (let sy = 0; sy < k; sy++) for (let sx = 0; sx < k; sx++) {
+            const ee = e0 + (px + (sx + 0.5) / k) * p, nn = n0 - (py + (sy + 0.5) / k) * p;
+            votes[at(Math.floor((ee - grid.minE) / res), Math.floor((grid.maxN - nn) / res))]++;
+          }
+          for (let c = 0; c < 32; c++) { const v = votes[c]; if (v > wA) { Bc = A; wB = wA; A = c; wA = v; } else if (v > wB) { Bc = c; wB = v; } }
         }
-        out[py * TILE_PX + px] = v;
+        const o = (py * N + px) * 3;
+        if (!A) { rgb[o] = -1; continue; } // outside: transparent
+        any = true;
+        let r = COL[A][0], g = COL[A][1], b = COL[A][2];
+        const mix = (col, t) => { r += (col[0] - r) * t; g += (col[1] - g) * t; b += (col[2] - b) * t; };
+        if (Bc && wB > 0) {
+          if (!k) {
+            // a ramp of about 1.5 pixels across the edge (anti-aliasing); no separate kerb lines: one-pixel lines
+            // along a slanted edge alternate light and dark and read as a saw
+            const dist = ((wA - wB) / (wA + wB)) * pxPerSigma;
+            mix(COL[Bc], q8(0.5 - dist / 1.5));
+          } else {
+            mix(COL[Bc], q8(Math.min(0.5, wB / (wA + wB))));
+          }
+        }
+        if (paintHere && A === SURFACE.road) {
+          const i2 = py * 2 * N2 + px * 2, c4 = cov[i2] + cov[i2 + 1] + cov[i2 + N2] + cov[i2 + N2 + 1];
+          if (c4) mix(COL[SURFACE.paint], c4 / 4);
+        }
+        rgb[o] = r; rgb[o + 1] = g; rgb[o + 2] = b;
+      }
+      if (!any) continue;
+      // per-tile palette (index 0 transparent)
+      let shift = 0, palette, ok = false;
+      while (!ok) {
+        const map = new Map();
+        palette = ['#000000'];
+        ok = true;
+        for (let i = 0; i < N * N; i++) {
+          if (rgb[i * 3] < 0) { out[i] = 0; continue; }
+          const rr = (Math.round(rgb[i * 3]) >> shift) << shift, gg = (Math.round(rgb[i * 3 + 1]) >> shift) << shift, bb = (Math.round(rgb[i * 3 + 2]) >> shift) << shift;
+          const key = (rr << 16) | (gg << 8) | bb;
+          let idx = map.get(key);
+          if (idx === undefined) {
+            if (palette.length >= 256) { ok = false; break; }
+            idx = palette.length;
+            map.set(key, idx);
+            palette.push('#' + key.toString(16).padStart(6, '0'));
+          }
+          out[i] = idx;
+        }
+        shift++;
       }
       const file = path.join(outDir, String(z), `${tx}_${ty}.png`);
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const data = png8(TILE_PX, TILE_PX, Buffer.from(out.buffer, out.byteOffset, out.byteLength), PALETTE);
+      const data = png8(N, N, Buffer.from(out.buffer, out.byteOffset, out.byteLength), palette);
       fs.writeFileSync(file, data);
       bytes += data.length;
       manifest.push(`${z}/${tx}_${ty}`);
