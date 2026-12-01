@@ -664,6 +664,11 @@ float gJoints(vec2 p, float s, float wdt, float fw) {
   float d = min(q.x, q.y);
   return 1.0 - smoothstep(wdt, wdt + fw * 1.5, d);
 }
+// classes whose edges are natural (grass, fields, woods, bare ground, paths, water, sand)
+bool gSoft(int id) { return id == 3 || id == 5 || id == 7 || id == 8 || id == 9 || id == 10 || id == 11 || id == 14 || id == 15 || id == 17 || id == 23; }
+// paving and yards take part in a natural edge when the other side is one (a lawn on a square)
+bool gWarp(int id) { return gSoft(id) || id == 2 || id == 6 || id == 18 || id == 19; }
+const vec3 G_SUN = vec3(0.709, 0.429, 0.560); // SUN_DIR in the scene (x, y, z)
 vec3 groundDetail(int id, vec2 P, float fw) {
   float fine = 1.0 - smoothstep(0.03, 0.25, fw);   // grain-size detail
   float mid = 1.0 - smoothstep(0.08, 0.8, fw);     // slab-size detail
@@ -683,11 +688,12 @@ vec3 groundDetail(int id, vec2 P, float fw) {
     float j = gJoints(P, 1.2, 0.02, fw) * mid;
     return vec3((0.95 + 0.08 * gFbm(P * 0.4) + (gHash(floor(P * 20.0)) - 0.5) * 0.05 * fine) * (1.0 - 0.10 * j));
   }
-  if (id == 3 || id == 9 || id == 10 || id == 11) { // grass: two-tone mottling, drier patches
-    float m = gFbm(P * 0.22), m2 = gFbm(P * 1.6 + 7.0);
-    float blades = (gHash(floor(P * 18.0)) - 0.5) * 0.12 * fine;
-    vec3 dry = vec3(1.10, 1.05, 0.80), lush = vec3(0.86, 0.94, 0.86);
-    return mix(lush, dry, smoothstep(0.35, 0.75, m)) * (0.94 + 0.12 * m2 + blades);
+  if (id == 3 || id == 9 || id == 10 || id == 11) { // grass: lush and dry patches, clumps, blades
+    float m = gFbm(P * 0.12), m2 = gFbm(P * 0.9 + 7.0), m3 = gFbm(P * 4.0 + 3.0);
+    float blades = (gHash(floor(P * 28.0)) - 0.5) * 0.16 * fine + (gHash(floor(P * 9.0)) - 0.5) * 0.08 * mid;
+    vec3 dry = vec3(1.12, 1.06, 0.78), lush = vec3(0.82, 0.95, 0.84);
+    vec3 c = mix(lush, dry, smoothstep(0.38, 0.78, m + 0.15 * (m2 - 0.5)));
+    return c * (0.90 + 0.16 * m2 + 0.08 * (m3 - 0.5) * mid + blades);
   }
   if (id == 4) { // sports pitch: mowing stripes
     float s = step(0.5, fract(P.x / 6.0));
@@ -713,10 +719,7 @@ vec3 groundDetail(int id, vec2 P, float fw) {
     float m = gFbm(P * 0.6);
     return vec3(0.94 + 0.08 * m + (gHash(floor(P * 40.0)) - 0.5) * 0.06 * fine);
   }
-  if (id == 5 || id == 17) { // water
-    float w = gFbm(P * 0.6 + vec2(0.0, 3.0));
-    return vec3(0.92 + 0.14 * w);
-  }
+  if (id == 5 || id == 17) return vec3(1.0); // water: see groundShader
   if (id == 20) { // worn paint
     return vec3(0.93 + 0.10 * gFbm(P * 3.0));
   }
@@ -728,7 +731,7 @@ function groundShader(shader) {
     .replace('#include <common>', '#include <common>\nvarying vec3 vWorldG;')
     .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWorldG = (modelMatrix * vec4(transformed, 1.0)).xyz;');
   shader.fragmentShader = shader.fragmentShader
-    .replace('#include <common>', '#include <common>\n#ifdef GROUND_DETAIL\n' + GROUND_GLSL + '\n#endif')
+    .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\n#ifdef GROUND_DETAIL\n' + GROUND_GLSL + GROUND_GLSL_MAP + '\n#endif')
     .replace('#include <map_fragment>', `#include <map_fragment>
 #ifdef GROUND_DETAIL
   {
@@ -737,10 +740,78 @@ function groundShader(shader) {
     int id = int(floor((texelFetch(map, tc, 0).a * 255.0 - 128.0) / 4.0 + 0.5));
     vec2 P = mod(vWorldG.xz, 2000.0);
     float fw = length(fwidth(vWorldG.xz));
+    // texture units per metre, and the class / colour at a point displaced by (dx, dz) metres
+    float uvm = length(fwidth(vMapUv)) / max(fw, 1e-5);
+    #define G_TC(d) clamp(ivec2((vMapUv + vec2((d).x, -(d).y) * uvm) * vec2(ts)), ivec2(0), ts - 1)
+    #define G_ID(t) int(floor((texelFetch(map, t, 0).a * 255.0 - 128.0) / 4.0 + 0.5))
+    // natural edges: between grass, fields, bare ground, woods and water the border is pushed around by noise
+    // (about a metre, with a finer wobble), so it looks like a real edge instead of a smooth painted blur
+    float near = 1.0 - smoothstep(0.15, 0.6, fw);
+    if (near > 0.0 && gWarp(id)) {
+      vec2 warp = (vec2(gFbm(P * 0.33), gFbm(P * 0.33 + 17.3)) - 0.5) * 2.2 + (vec2(gNoise(P * 2.1), gNoise(P * 2.1 + 5.2)) - 0.5) * 0.5;
+      vec3 cw;
+      int iw = gIdAt(vMapUv + vec2(warp.x, -warp.y) * uvm * near, ts, cw);
+      if (iw != id && gWarp(iw) && (gSoft(id) || gSoft(iw))) { diffuseColor.rgb = cw; id = iw; }
+      // a slightly darker rim where grass meets something else
+      if (id == 3 || id == 9 || id == 10 || id == 11) {
+        int ir = G_ID(G_TC(warp * near + normalize(warp + 1e-4) * 0.45));
+        if (!(ir == 3 || ir == 9 || ir == 10 || ir == 11)) diffuseColor.rgb *= mix(1.0, 0.86, near);
+      }
+    }
     diffuseColor.rgb *= groundDetail(id, P, fw);
+    if (id == 5 || id == 17) {
+      // water: deep and shallow tones (shallow near the banks), ripples, the sky mirrored at grazing angles
+      // and the sun glinting
+      float shore = 0.0;
+      for (int k = 0; k < 8; k++) {
+        float a = float(k) * 0.7854;
+        vec2 d = vec2(cos(a), sin(a));
+        shore += (G_ID(G_TC(d * 1.2)) == id ? 0.0 : 0.6) + (G_ID(G_TC(d * 3.0)) == id ? 0.0 : 0.4);
+      }
+      shore = clamp(shore / 4.0, 0.0, 1.0);
+      vec3 deep = vec3(0.030, 0.105, 0.150), shallow = vec3(0.090, 0.205, 0.215);
+      float body = gFbm(P * 0.08 + 2.0);
+      diffuseColor.rgb = mix(deep, shallow, shore) * (0.9 + 0.2 * body);
+      float e = 0.35;
+      vec2 Q = P * 1.3;
+      float hx = gFbm(Q + vec2(e, 0.0)) - gFbm(Q - vec2(e, 0.0)), hz = gFbm(Q + vec2(0.0, e)) - gFbm(Q - vec2(0.0, e));
+      vec3 Nw = normalize(vec3(-hx * 0.5, 1.0, -hz * 0.5));
+      vec3 V = normalize(cameraPosition - vWorldG);
+      float fres = 0.03 + 0.97 * pow(1.0 - max(dot(Nw, V), 0.0), 5.0);
+      vec3 R = reflect(-V, Nw);
+      float glint = pow(max(dot(R, G_SUN), 0.0), 180.0);
+      totalEmissiveRadiance += vec3(0.50, 0.62, 0.78) * fres * 0.9 + vec3(1.0, 0.9, 0.75) * glint * 2.5 * near;
+      diffuseColor.rgb *= 1.0 - 0.5 * fres;
+    }
+    #undef G_TC
+    #undef G_ID
   }
 #endif`);
 }
+
+// the class at a point of the tile image: the class with most bilinear weight among the four texels around it,
+// so class borders come out as smooth curves instead of texel squares; col = the colour of a texel of that class
+const GROUND_GLSL_MAP = /* glsl */ `
+int gId4(vec4 c) { return int(floor((c.a * 255.0 - 128.0) / 4.0 + 0.5)); }
+int gIdAt(vec2 uv, ivec2 ts, out vec3 col) {
+  vec2 f = uv * vec2(ts) - 0.5;
+  ivec2 b = ivec2(floor(f));
+  vec2 w = fract(f);
+  vec4 c0 = texelFetch(map, clamp(b, ivec2(0), ts - 1), 0), c1 = texelFetch(map, clamp(b + ivec2(1, 0), ivec2(0), ts - 1), 0);
+  vec4 c2 = texelFetch(map, clamp(b + ivec2(0, 1), ivec2(0), ts - 1), 0), c3 = texelFetch(map, clamp(b + ivec2(1, 1), ivec2(0), ts - 1), 0);
+  int i0 = gId4(c0), i1 = gId4(c1), i2 = gId4(c2), i3 = gId4(c3);
+  float w0 = (1.0 - w.x) * (1.0 - w.y), w1 = w.x * (1.0 - w.y), w2 = (1.0 - w.x) * w.y, w3 = w.x * w.y;
+  float s0 = w0 + (i1 == i0 ? w1 : 0.0) + (i2 == i0 ? w2 : 0.0) + (i3 == i0 ? w3 : 0.0);
+  float s1 = w1 + (i0 == i1 ? w0 : 0.0) + (i2 == i1 ? w2 : 0.0) + (i3 == i1 ? w3 : 0.0);
+  float s2 = w2 + (i0 == i2 ? w0 : 0.0) + (i1 == i2 ? w1 : 0.0) + (i3 == i2 ? w3 : 0.0);
+  float s3 = w3 + (i0 == i3 ? w0 : 0.0) + (i1 == i3 ? w1 : 0.0) + (i2 == i3 ? w2 : 0.0);
+  int id = i0; col = c0.rgb; float best = s0;
+  if (s1 > best) { best = s1; id = i1; col = c1.rgb; }
+  if (s2 > best) { best = s2; id = i2; col = c2.rgb; }
+  if (s3 > best) { id = i3; col = c3.rgb; }
+  return id;
+}
+`;
 
 // ---------- ground tiles (scripts/tiles.mjs) ----------
 // The ground is the relief cut into square tiles, each with its own image: more detail near the camera, like a
@@ -1000,16 +1071,17 @@ async function loadKerbs() {
 }
 
 // ---------- railway track and bridges ----------
-// rails.bin: per track axis, points every metre [x, y, dz] (dm; dz = height above the terrain, on bridges).
+// rails.bin: per track axis, points every metre [x, y, bridge, t] (x, y in dm; on a bridge, its index in
+// bridges.json + 1 and the fraction along the deck x 10000).
 // Each track is a ballast bed in 3D (a trapezoid 4.2 m at the foot, 2.9 m on top, 0.32 m high) with concrete
 // sleepers every 0.6 m drawn on its top by the shader, and two steel rails at Iberian gauge on the sleepers.
 let railMesh;
 const BALLAST_TOP = 0.32;
-function trackFrame(pts, n, zOf) {
+function trackFrame(pts, n, zOf, stride = 3) {
   // centre points in scene coordinates and the horizontal normal (to the left) at each point, mitred
   const P = [], Nn = [];
   for (let i = 0; i < n; i++) {
-    const x = pts[i * 3] / 10, y = pts[i * 3 + 1] / 10;
+    const x = pts[i * stride] / 10, y = pts[i * stride + 1] / 10;
     P.push([x, zOf(i, x, y), -y]);
   }
   for (let i = 0; i < n; i++) {
@@ -1041,6 +1113,7 @@ float rHash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32
   }`);
 }
 async function loadRails() {
+  await bridgesReady;
   const buf = await fetch(DATA + 'rails.bin').then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
   if (!buf) return;
   const count = new Uint32Array(buf, 0, 1)[0];
@@ -1050,9 +1123,9 @@ async function loadRails() {
   for (let r = 0; r < count; r++) {
     const n = new Uint32Array(buf, off, 1)[0];
     off += 4;
-    const pts = new Int16Array(buf, off, n * 3);
-    off += n * 6 + ((n * 6) % 4 ? 4 - ((n * 6) % 4) : 0);
-    const { P, Nn } = trackFrame(pts, n, (i, x, y) => heightAt(x, -y) + pts[i * 3 + 2] / 10);
+    const pts = new Int16Array(buf, off, n * 4);
+    off += n * 8;
+    const { P, Nn } = trackFrame(pts, n, (i, x, y) => (pts[i * 4 + 2] > 0 ? deckZ(pts[i * 4 + 2] - 1, pts[i * 4 + 3] / 10000) : heightAt(x, -y)), 4);
     const at = (i, o, h) => [P[i][0] + Nn[i][0] * o, P[i][1] + h, P[i][2] + Nn[i][1] * o];
     let u = 0;
     for (let i = 1; i < n; i++) {
@@ -1096,64 +1169,103 @@ async function loadRails() {
   invalidate(true);
 }
 
-// bridges.json: decks of road, rail and foot bridges, [x, y, dz] in dm (dz above the terrain). A deck is a slab
-// 1.1 m thick with parapets, piers where it is high enough, asphalt and white lines on road bridges.
-let bridgeGroup;
-async function loadBridges() {
-  const list = await fetch(DATA + 'bridges.json').then((r) => (r.ok ? r.json() : null)).catch(() => null);
-  if (!list) return;
-  const TOP = { road: '#4f5257', rail: '#6d6862', foot: '#cdc1af' };
-  const tops = { road: [], rail: [], foot: [] }, conc = [], paint = [];
-  const tri = (arr, ...v) => { for (const p of v) arr.push(...p); };
-  const quad = (arr, A, B, C, D) => tri(arr, A, B, C, A, C, D);
-  for (const b of list) {
-    const n = b.p.length / 3;
-    const { P, Nn } = trackFrame(b.p, n, (i, x, y) => heightAt(x, -y) + b.p[i * 3 + 2] / 10);
-    const at = (i, o, h) => [P[i][0] + Nn[i][0] * o, P[i][1] + h, P[i][2] + Nn[i][1] * o];
-    const H = b.h, T = 1.1, PH = b.k === 'foot' ? 1.1 : 0.9, PW = 0.25;
-    let u = 0, nextPier = 12;
-    for (let i = 1; i < n; i++) {
-      const a = i - 1, c = i, du = Math.hypot(P[c][0] - P[a][0], P[c][2] - P[a][2]);
-      quad(tops[b.k], at(a, H - PW, 0), at(a, -H + PW, 0), at(c, -H + PW, 0), at(c, H - PW, 0)); // deck
-      quad(conc, at(a, H, -T), at(a, H, 0), at(c, H, 0), at(c, H, -T)); // sides
-      quad(conc, at(a, -H, 0), at(a, -H, -T), at(c, -H, -T), at(c, -H, 0));
-      quad(conc, at(a, -H, -T), at(a, H, -T), at(c, H, -T), at(c, -H, -T)); // underside
-      for (const sg of [1, -1]) { // parapets
-        const o = H * sg, oi = (H - PW) * sg;
-        quad(conc, at(a, o, 0), at(a, o, PH), at(c, o, PH), at(c, o, 0));
-        quad(conc, at(a, oi, PH), at(a, oi, 0), at(c, oi, 0), at(c, oi, PH));
-        quad(conc, at(a, o, PH), at(a, oi, PH), at(c, oi, PH), at(c, o, PH));
+// bridges.json (scripts/bridges.mjs): per bridge its kind, half width, lanes, one way, its two ends and the
+// pieces inside the model ([x, y, t x 1000], dm). The deck runs straight between the terrain at its two ends,
+// as a slab with parapets on columns (two under wide decks, with a cap beam), white lines on road bridges.
+let bridgeGroup, bridgeData = [];
+let bridgesReadyResolve;
+const bridgesReady = new Promise((r) => { bridgesReadyResolve = r; });
+// the deck: straight between the terrain at its ends; a road or foot bridge over a street or a track rises in a
+// smooth crest (a parabola) to leave 5.3 m (4.5 m) free above it. Railway decks stay straight: a railway does
+// not hump (there the road below is in a cutting the 20 m relief cannot show).
+function deckZ(i, t) {
+  const b = bridgeData[i], e = b.e;
+  if (b.zA === undefined) {
+    b.zA = heightAt(e[0] / 10, -e[1] / 10);
+    b.zB = heightAt(e[2] / 10, -e[3] / 10);
+    b.crest = 0;
+    if (b.k !== 'rail') {
+      const clear = b.k === 'foot' ? 4.5 + 0.6 : 5.3 + 1.2;
+      for (let k = 0; k < (b.x || []).length; k += 3) {
+        const tc = b.x[k + 2] / 1000, lin = b.zA + (b.zB - b.zA) * tc;
+        const need = heightAt(b.x[k] / 10, -b.x[k + 1] / 10) + clear - lin;
+        b.crest = Math.max(b.crest, need / (4 * tc * (1 - tc)));
       }
-      // piers every ~22 m where the deck is more than 3 m above the ground
-      while (u + du >= nextPier && nextPier < u + du) {
-        const t = (nextPier - u) / du, cx = P[a][0] + (P[c][0] - P[a][0]) * t, cz = P[a][2] + (P[c][2] - P[a][2]) * t;
-        const top = P[a][1] + (P[c][1] - P[a][1]) * t - T, g = heightAt(cx, cz) - 0.5;
-        if (top - g > 3 && nextPier > 8) {
-          const nx = Nn[a][0], nz = Nn[a][1], tx = -nz, tz = nx, w = H * 0.7, d = 0.6;
-          const C = (ox, oz, y) => [cx + nx * ox + tx * oz, y, cz + nz * ox + tz * oz];
-          quad(conc, C(-w, -d, g), C(w, -d, g), C(w, -d, top), C(-w, -d, top));
-          quad(conc, C(w, d, g), C(-w, d, g), C(-w, d, top), C(w, d, top));
-          quad(conc, C(w, -d, g), C(w, d, g), C(w, d, top), C(w, -d, top));
-          quad(conc, C(-w, d, g), C(-w, -d, g), C(-w, -d, top), C(-w, d, top));
-        }
-        nextPier += 22;
-      }
-      // white lines on road decks: edges solid, lanes dashed (3 m every 7.5 m)
-      if (b.k === 'road') {
-        const cw = H - PW - 0.75, line = (o, s0, s1) => {
-          const ta = (s0 - u) / du, tb = (s1 - u) / du;
-          const L = (t, oo) => { const A = at(a, oo, 0.03), B = at(c, oo, 0.03); return [A[0] + (B[0] - A[0]) * t, A[1] + (B[1] - A[1]) * t, A[2] + (B[2] - A[2]) * t]; };
-          quad(paint, L(ta, o + 0.075), L(ta, o - 0.075), L(tb, o - 0.075), L(tb, o + 0.075));
-        };
-        line(cw, u, u + du); line(-cw, u, u + du);
-        const offs = [];
-        if (b.o) for (let k = 1; k < b.l; k++) offs.push(-cw + (2 * cw * k) / b.l);
-        else { offs.push(0); for (let k = 1; k < b.l / 2; k++) { offs.push((2 * cw * k) / b.l); offs.push((-2 * cw * k) / b.l); } }
-        for (const o of offs) for (let s0 = Math.ceil(u / 7.5) * 7.5; s0 < u + du; s0 += 7.5) line(o, s0, Math.min(u + du, s0 + 3));
-      }
-      u += du;
+      b.crest = Math.min(b.crest, 9);
     }
   }
+  return b.zA + (b.zB - b.zA) * t + b.crest * 4 * t * (1 - t);
+}
+async function loadBridges() {
+  bridgeData = (await fetch(DATA + 'bridges.json').then((r) => (r.ok ? r.json() : [])).catch(() => [])) || [];
+  bridgesReadyResolve();
+  const TOP = { road: '#4f5257', rail: '#6d6862', foot: '#cbbfae' };
+  const tops = { road: [], rail: [], foot: [] }, side = [], under = [], parapet = [], piers = [], paint = [];
+  const tri = (arr, ...v) => { for (const p of v) arr.push(...p); };
+  const quad = (arr, A, B, C, D) => tri(arr, A, B, C, A, C, D);
+  // a vertical box from y0 to y1 centred on (cx, cz), half sizes along (ax) and across (cr) the deck
+  const box = (arr, cx, cz, tx, tz, ax, cr, y0, y1) => {
+    const nx = -tz, nz = tx; // across
+    const C = (a, c, y) => [cx + tx * a + nx * c, y, cz + tz * a + nz * c];
+    quad(arr, C(-ax, -cr, y0), C(ax, -cr, y0), C(ax, -cr, y1), C(-ax, -cr, y1));
+    quad(arr, C(ax, cr, y0), C(-ax, cr, y0), C(-ax, cr, y1), C(ax, cr, y1));
+    quad(arr, C(ax, -cr, y0), C(ax, cr, y0), C(ax, cr, y1), C(ax, -cr, y1));
+    quad(arr, C(-ax, cr, y0), C(-ax, -cr, y0), C(-ax, -cr, y1), C(-ax, cr, y1));
+    quad(arr, C(-ax, -cr, y0), C(-ax, cr, y0), C(ax, cr, y0), C(ax, -cr, y0));
+  };
+  bridgeData.forEach((b, bi) => {
+    const H = b.h, foot = b.k === 'foot', T = foot ? 0.6 : 1.2, PH = foot ? 1.1 : 0.9, PW = foot ? 0.12 : 0.3;
+    const e = b.e, full = Math.hypot(e[2] - e[0], e[3] - e[1]) / 10;
+    for (const p of b.ps) {
+      const n = p.length / 3;
+      const { P, Nn } = trackFrame(p, n, (i) => deckZ(bi, p[i * 3 + 2] / 1000));
+      const at = (i, o, h) => [P[i][0] + Nn[i][0] * o, P[i][1] + h, P[i][2] + Nn[i][1] * o];
+      // length of the whole deck along its axis (for the spacing of the columns): from the fractions
+      let pl = 0;
+      for (let i = 1; i < n; i++) pl += Math.hypot(P[i][0] - P[i - 1][0], P[i][2] - P[i - 1][2]);
+      const dt = (p[(n - 1) * 3 + 2] - p[2]) / 1000, L = dt > 0.01 ? pl / dt : Math.max(full, pl);
+      const step = foot ? 18 : 26, nSpans = Math.max(1, Math.round(L / step));
+      let u = (p[2] / 1000) * L;
+      for (let i = 1; i < n; i++) {
+        const a = i - 1, c = i, du = Math.hypot(P[c][0] - P[a][0], P[c][2] - P[a][2]);
+        quad(tops[b.k], at(a, H - PW, 0), at(a, -H + PW, 0), at(c, -H + PW, 0), at(c, H - PW, 0));
+        quad(side, at(a, H, -T), at(a, H, PH), at(c, H, PH), at(c, H, -T));
+        quad(side, at(a, -H, PH), at(a, -H, -T), at(c, -H, -T), at(c, -H, PH));
+        quad(under, at(a, -H, -T), at(a, H, -T), at(c, H, -T), at(c, -H, -T));
+        for (const sg of [1, -1]) {
+          const oi = (H - PW) * sg;
+          quad(parapet, at(a, oi, PH), at(a, oi, 0), at(c, oi, 0), at(c, oi, PH));
+          quad(parapet, at(a, H * sg, PH), at(a, oi, PH), at(c, oi, PH), at(c, H * sg, PH));
+        }
+        // columns at the span joints, where the deck is high enough
+        for (let k = 1; k < nSpans; k++) {
+          const sk = (k * L) / nSpans;
+          if (sk < u || sk >= u + du) continue;
+          const t = (sk - u) / du, cx = P[a][0] + (P[c][0] - P[a][0]) * t, cz = P[a][2] + (P[c][2] - P[a][2]) * t;
+          const top = P[a][1] + (P[c][1] - P[a][1]) * t - T, g = heightAt(cx, cz) - 0.3;
+          if (top - g < 2.5) continue;
+          const tx = (P[c][0] - P[a][0]) / (du || 1), tz = (P[c][2] - P[a][2]) / (du || 1);
+          const col = foot ? 0.25 : 0.55;
+          if (foot || H < 4) box(piers, cx, cz, tx, tz, col, col, g, top);
+          else for (const o of [-(H - 1.8), H - 1.8]) box(piers, cx + -tz * o, cz + tx * o, tx, tz, col, col, g, top - 0.9);
+          if (!foot) box(piers, cx, cz, tx, tz, 0.7, H - 0.6, top - 0.9, top); // cap beam
+        }
+        if (b.k === 'road') {
+          const cw = H - PW - 0.6, line = (o, s0, s1) => {
+            const ta = (s0 - u) / du, tb = (s1 - u) / du;
+            const Lp = (t, oo) => { const A = at(a, oo, 0.03), B = at(c, oo, 0.03); return [A[0] + (B[0] - A[0]) * t, A[1] + (B[1] - A[1]) * t, A[2] + (B[2] - A[2]) * t]; };
+            quad(paint, Lp(ta, o + 0.075), Lp(ta, o - 0.075), Lp(tb, o - 0.075), Lp(tb, o + 0.075));
+          };
+          line(cw, u, u + du); line(-cw, u, u + du);
+          const offs = [];
+          if (b.o) for (let k = 1; k < b.l; k++) offs.push(-cw + (2 * cw * k) / b.l);
+          else { offs.push(0); for (let k = 1; k < b.l / 2; k++) { offs.push((2 * cw * k) / b.l); offs.push((-2 * cw * k) / b.l); } }
+          for (const o of offs) for (let s0 = Math.ceil(u / 7.5) * 7.5; s0 < u + du; s0 += 7.5) line(o, s0, Math.min(u + du, s0 + 3));
+        }
+        u += du;
+      }
+    }
+  });
   bridgeGroup = new THREE.Group();
   const mk = (pos, color) => {
     if (!pos.length) return;
@@ -1166,7 +1278,10 @@ async function loadBridges() {
     bridgeGroup.add(m);
   };
   for (const k of Object.keys(tops)) mk(tops[k], TOP[k]);
-  mk(conc, '#c9c4ba');
+  mk(side, '#c2bcb1');
+  mk(under, '#8f8a82');
+  mk(parapet, '#d9d5cd');
+  mk(piers, '#bdb7ad');
   mk(paint, '#ecebe5');
   scene.add(bridgeGroup);
   invalidate(true);

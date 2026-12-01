@@ -490,13 +490,9 @@ const streetAxes = [
   const ext = extendBoundary(boundaryUtm, frame, partRings, streetAxes.filter((a) => a.kind !== 'motorway').map((a) => a.line), roundabouts, log);
   if (ext) boundaryUtm = ext.map((poly) => poly.map((ring) => smoothRing(ring.flat())));
 }
-// bridges: decks from the LiDAR surface; the streets and the ballast are not drawn on the ground under them
-const dsmAt = (x, y) => {
-  const c = Math.floor(x - srcFrame.minE), r = Math.floor(srcFrame.maxN - y);
-  return c < 0 || r < 0 || c >= lidar.g.w || r >= lidar.g.h ? NaN : lidar.dsm[r * lidar.g.w + c];
-};
+// bridges (scripts/bridges.mjs): the streets and the ballast are not drawn on the ground under them
 log('Bridges');
-const bridges = buildBridges(osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && e.tags.bridge).map((e) => ({ tags: e.tags, line: wayLine(e) })), dsmAt, demAt, log);
+const bridges = buildBridges(osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && e.tags.bridge).map((e) => ({ tags: e.tags, line: wayLine(e) })), demAt, log);
 const groundAxes = streetAxes.flatMap((a) => cutAtBridges([a.line], bridges, ['road']).map((line) => ({ line, kind: a.kind })));
 const railTracks = mtmLines(roadLines, /^C_FERROCARRIL_VIA_AMPLA$/);
 const railGround = cutAtBridges(railTracks, bridges, ['rail']);
@@ -569,8 +565,9 @@ log('Kerbs');
   fs.writeFileSync(path.join(OUT, 'kerbs.bin'), Buffer.concat(parts));
 }
 {
-  // rails.bin: Uint32 count, then per track Uint32 points and Int16 x, y, dz (dm; x, y from the scene origin,
-  // dz = height above the terrain, > 0 on bridges), every metre, cut at the edge of the model
+  // rails.bin: Uint32 count, then per track Uint32 points and Int16 x, y, bridge, t (x, y in dm from the scene
+  // origin; on a bridge, its index in bridges.json + 1 and the fraction along it x 10000, else 0, 0), every
+  // metre, cut at the edge of the model
   const runs = [];
   for (const line of railTracks) {
     let cur = [];
@@ -585,15 +582,15 @@ log('Kerbs');
       const p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
       if (!inMuni(p[0], p[1])) { if (cur.length > 1) runs.push(cur); cur = []; continue; }
       const on = bridgeAt(bridges, ['rail'], p, (b[0] - a[0]) / L, (b[1] - a[1]) / L);
-      cur.push([p[0], p[1], on ? Math.max(0, on.z - demAt(p[0], p[1])) : 0]);
+      cur.push([p[0], p[1], on ? bridges.indexOf(on.b) + 1 : 0, on ? Math.round(on.t * 10000) : 0]);
     }
     if (cur.length > 1) runs.push(cur);
   }
   const parts = [Buffer.from(new Uint32Array([runs.length]).buffer)];
   for (const r of runs) {
     parts.push(Buffer.from(new Uint32Array([r.length]).buffer));
-    const a = new Int16Array(r.length * 3);
-    r.forEach(([x, y, dz], i) => { a[i * 3] = dm(x - frame.E0); a[i * 3 + 1] = dm(y - frame.N0); a[i * 3 + 2] = dm(dz); });
+    const a = new Int16Array(r.length * 4);
+    r.forEach(([x, y, bi, t], i) => { a.set([dm(x - frame.E0), dm(y - frame.N0), bi, t], i * 4); });
     parts.push(Buffer.from(a.buffer));
     if (a.byteLength % 4) parts.push(Buffer.alloc(4 - (a.byteLength % 4)));
   }
@@ -601,16 +598,32 @@ log('Kerbs');
   log(`  rails.bin: ${runs.length} tracks`);
 }
 {
-  // bridges.json: decks cut at the edge of the model; points [x, y (dm from the origin), dz (dm above the terrain)]
-  const out = [];
-  for (const b of bridges) {
+  // bridges.json: one entry per bridge (the rails refer to them by index): kind, half width, lanes, one way,
+  // e = the two ends [x, y, x, y] (the viewer takes the deck heights there from its terrain) and ps = the pieces
+  // inside the model, points [x, y, t x 1000] (dm from the origin; t = fraction along the deck), x = the streets
+  // and tracks that pass under it, [x, y, t x 1000]
+  const out = bridges.map((b) => {
+    const ps = [];
     let cur = [];
-    const flush = () => { if (cur.length > 1) out.push({ k: b.k, h: b.half, l: b.lanes, o: b.oneway ? 1 : 0, p: cur.flat() }); cur = []; };
-    for (const [x, y, z] of b.pts) { if (inMuni(x, y)) cur.push([dm(x - frame.E0), dm(y - frame.N0), dm(Math.max(0, z - demAt(x, y)))]); else flush(); }
+    const flush = () => { if (cur.length > 1) ps.push(cur.flat()); cur = []; };
+    for (const [x, y, , t] of b.pts) { if (inMuni(x, y)) cur.push([dm(x - frame.E0), dm(y - frame.N0), Math.round(t * 1000)]); else flush(); }
     flush();
-  }
+    const A = b.pts[0], B = b.pts.at(-1);
+    // what passes under it (streets and tracks on the ground): the deck must clear them, x = [x, y, t x 1000]
+    const x = [];
+    for (const line of [...groundAxes.map((g) => g.line), ...railGround]) for (let i = 1; i < line.length; i++) for (let j = 1; j < b.pts.length; j++) {
+      const p = line[i - 1], q = line[i], u = b.pts[j - 1], v = b.pts[j];
+      const r = [q[0] - p[0], q[1] - p[1]], w = [v[0] - u[0], v[1] - u[1]], den = r[0] * w[1] - r[1] * w[0];
+      if (Math.abs(den) < 1e-9) continue;
+      const ta = ((u[0] - p[0]) * w[1] - (u[1] - p[1]) * w[0]) / den, tb = ((u[0] - p[0]) * r[1] - (u[1] - p[1]) * r[0]) / den;
+      if (ta < 0 || ta > 1 || tb < 0 || tb > 1) continue;
+      const t = u[3] + (v[3] - u[3]) * tb;
+      if (t > 0.08 && t < 0.92) x.push([dm(u[0] + w[0] * tb - frame.E0), dm(u[1] + w[1] * tb - frame.N0), Math.round(t * 1000)]);
+    }
+    return { k: b.k, h: +b.half.toFixed(2), l: b.lanes, o: b.oneway ? 1 : 0, e: [dm(A[0] - frame.E0), dm(A[1] - frame.N0), dm(B[0] - frame.E0), dm(B[1] - frame.N0)], x: x.flat(), ps };
+  });
   fs.writeFileSync(path.join(OUT, 'bridges.json'), JSON.stringify(out));
-  log(`  bridges.json: ${out.length} decks`);
+  log(`  bridges.json: ${out.filter((b) => b.ps.length).length} decks in the model`);
 }
 // edge of the model: the boundary every 4 m, with the ground class just inside (for the top of the plinth)
 const edge = boundaryUtm.flatMap((poly) => poly.map((flat) => {
