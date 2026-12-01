@@ -5,6 +5,7 @@ Barberà del Vallès en 3D, construïda amb dades obertes. Eina no oficial.
 - **Edificis**: Cadastre (INSPIRE Buildings): planta, nombre de plantes, ús, any de construcció, habitatges i superfície.
 - **Alçades i cobertes**: ICGC, models de superfícies i del terreny del vol LiDAR de l'AMB 2022 (25 cm, GeoTIFF optimitzat per al núvol). Es llegeix la vista general d'1 m només de la zona amb peticions per rangs (`geotiff`). Per a cada part d'edifici s'ajusta una coberta plana, a dues aigües o a una vessant; on no hi ha dades (parts petites o edificis posteriors al 2022) l'alçada s'estima per les plantes.
 - **Arbres**: vegetació de més de 2,5 m (LiDAR menys terreny) amb NDVI > 0,12 a l'ortofoto infraroja de l'ICGC (WMS, 2022), fora dels edificis. Cada màxim local és un arbre i la capçada surt de les cel·les més properes.
+- **Terra modelat**: AMB, Mapa Topogràfic Metropolità 1:1000 (vol 2023), llegit del servei de mapes públic amb consultes REST (vectors amb Z), i parcel·les del Cadastre. A una graella de 0,5 m: espai privat = illes i parcel·les; la calçada s'omple des dels eixos de carrer i la vorera des de les illes alhora, sense travessar les línies de vorada; el verd surt de la vegetació baixa (LiDAR + NDVI) i d'OSM. Cada classe es vectoritza per teselles de 40 m i es triangula. Vorades, passos de vianants (parelles de línies del MTM) i pintura viària van a part.
 - **Relleu**: ICGC, model d'elevacions del terreny de 5 m (WCS).
 - **Planejament**: AMB, planejament urbanístic refós (qualificació i volumetria). Sense valor normatiu.
 - **Carrers, verd, aigua i tren**: © OpenStreetMap (Overpass).
@@ -12,9 +13,13 @@ Barberà del Vallès en 3D, construïda amb dades obertes. Eina no oficial.
 
 ## Maqueta
 
-Només es modela el terme municipal: el terreny es retalla pel límit (la textura del terra és transparent fora i
-`alphaTest` el talla) i s'assenta sobre un sòcol, com una maqueta. Les descàrregues cobreixen el terme més 500 m
-(memòria cau a `data/raw`); l'escena, el terme més 60 m. Arbres, carrers i zones només dins del terme.
+Només es modela el terme municipal, tallat com una maqueta:
+
+- El límit (ICGC 1:5.000) se suavitza (Douglas–Peucker d'1,5 m i Chaikin) i aquesta mateixa línia talla el terreny (la textura del terra és transparent fora i `alphaTest` el retalla), el terra modelat, els arbres i les vorades.
+- Sòcol de gruix constant (12 m sota el terreny a cada punt): la franja de dalt té el color del que hi ha a la vora (calçada, vorera, gespa o camp) amb una línia clara al cantell, i a sota tres estrats de terra amb la vora lleugerament ondulada.
+- La cara de sota és el mateix terreny desplaçat cap avall; sota la maqueta hi ha una ombra difusa i el cel és un degradat CSS.
+
+Les descàrregues cobreixen el terme més 500 m (memòria cau a `data/raw`); l'escena, el terme més 60 m.
 
 ## Modes
 

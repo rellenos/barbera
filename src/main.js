@@ -76,7 +76,7 @@ async function load() {
 
 // ---------- scene ----------
 function setupScene() {
-  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); // the sky is a CSS gradient behind the canvas
   renderer.setPixelRatio(maxRatio);
   renderer.setSize(innerWidth, innerHeight);
   renderer.shadowMap.enabled = true;
@@ -90,7 +90,6 @@ function setupScene() {
 
   scene = new THREE.Scene();
   const sky = new THREE.Color('#d6e1ea');
-  scene.background = sky;
   scene.fog = new THREE.Fog(sky, 3500, 9000);
 
   camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 5, 20000);
@@ -111,8 +110,7 @@ function setupScene() {
   controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
 
   scene.add(new THREE.HemisphereLight('#e6eef7', '#a89a80', 1.15));
-  // low morning sun from the south-east; the shadow camera covers the whole frame and stays fixed,
-  // so shadows do not shimmer while the view moves
+  // low morning sun from the south-east; the shadow area follows the view (see fitShadow)
   sun = new THREE.DirectionalLight('#ffeed6', 3.3);
   sun.castShadow = true;
   const s = sun.shadow;
@@ -196,7 +194,7 @@ function buildTerrain() {
     const h = (cc, rr) => pos[(rr * mx + cc) * 3 + 1];
     return (h(c, r) * (1 - tx) + h(c + 1, r) * tx) * (1 - ty) + (h(c, r + 1) * (1 - tx) + h(c + 1, r + 1) * tx) * ty;
   };
-  buildPlinth();
+  buildPlinth(g);
 }
 
 // ---------- the municipality as a model on a plinth ----------
@@ -218,47 +216,67 @@ function inMuni(x, y) {
   boundaryM ||= ringsM();
   return boundaryM.some((p) => pointInRing(x, y, p[0]) && !p.slice(1).some((h) => pointInRing(x, y, h)));
 }
-const PLINTH_BOTTOM = -16;
-function buildPlinth() {
+// A slab of constant thickness under the terrain, cut along the (smoothed) municipal boundary:
+//   - the top band takes the colour of what is on the surface at the edge (asphalt, pavement, grass, field)
+//     with a light line on the edge itself, then three soil strata with a gently wavy border;
+//   - the underside is the terrain itself shifted down, cut by the same texture alpha;
+//   - a soft drop shadow lies under the model.
+const PLINTH_DEPTH = 12;
+const STRATA = [ // [depth of the bottom of the band (m), colour]
+  [2.4, '#5d4838'], [6.2, '#8c6f51'], [9.6, '#a5875f'], [PLINTH_DEPTH, '#6f5845'],
+];
+let plinth; // { geo, lip: [[vertex, sample]], samples: [{x, y, c}] }
+function buildPlinth(terrainGeo) {
   boundaryM ||= ringsM();
-  const pos = [], nrm = [], col = [];
-  const top = new THREE.Color('#9c8467'), mid = new THREE.Color('#7d6852'), bot = new THREE.Color('#5d4e40');
-  const lip = new THREE.Color('#6f7d4f');
-  const v2 = (x, y) => new THREE.Vector2(x, y);
-  for (const poly of boundaryM) poly.forEach((flat, k) => {
-    // densify every 8 m so the top edge follows the terrain
-    let pts = [];
-    const n = flat.length / 2;
-    for (let i = 0; i < n; i++) {
-      const ax = flat[i * 2], ay = flat[i * 2 + 1], bx = flat[((i + 1) % n) * 2], by = flat[((i + 1) % n) * 2 + 1];
-      const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / 8));
-      for (let s = 0; s < steps; s++) pts.push(v2(ax + (bx - ax) * s / steps, ay + (by - ay) * s / steps));
-    }
-    const cw = THREE.ShapeUtils.isClockWise(pts);
-    if ((k === 0 && cw) || (k > 0 && !cw)) pts = pts.reverse();
+  // edge samples every 4 m with the ground class just inside (from the data); fallback: the boundary itself
+  const rings = (meta.edge || boundaryM.flat().map((flat) => ({ p: flat.map((v) => v * 10), c: [] }))).map((e) => {
+    const pts = [];
+    for (let i = 0; i < e.p.length; i += 2) pts.push({ x: e.p[i] / 10, y: e.p[i + 1] / 10, c: e.c[i / 2] || 0 });
+    return pts;
+  });
+  const pos = [], nrm = [], col = [], lip = [], samples = [];
+  const strata = STRATA.map(([d, c]) => [d, new THREE.Color(c)]);
+  const shade = (c, k) => c.clone().multiplyScalar(k);
+  const wave = (s, k) => 0.45 * Math.sin(s / 31 + k * 1.7) + 0.25 * Math.sin(s / 9.3 + k * 4.1);
+  for (const pts of rings) {
+    let s = 0;
     for (let i = 0; i < pts.length; i++) {
       const a = pts[i], b = pts[(i + 1) % pts.length];
-      const dE = b.x - a.x, dN = b.y - a.y, len = Math.hypot(dE, dN) || 1;
-      const nx = dN / len, nz = dE / len;
-      const ya = heightAt(a.x, -a.y) + 0.3, yb = heightAt(b.x, -b.y) + 0.3;
-      // a thin grass lip, then the soil getting darker downwards
-      const bands = [[ya, yb, lip, lip], [ya - 0.8, yb - 0.8, top, top], [PLINTH_BOTTOM + 6, PLINTH_BOTTOM + 6, mid, mid], [PLINTH_BOTTOM, PLINTH_BOTTOM, bot, bot]];
-      for (let j = 0; j < bands.length - 1; j++) {
-        const [a1, b1, c1] = bands[j], [a2, b2, c2] = bands[j + 1];
-        const ca = j === 0 ? lip : c1;
-        pos.push(a.x, a2, -a.y, b.x, b2, -b.y, b.x, b1, -b.y, a.x, a2, -a.y, b.x, b1, -b.y, a.x, a1, -a.y);
-        for (const c of [c2, c2, ca, c2, ca, ca]) col.push(c.r, c.g, c.b);
-        for (let m = 0; m < 6; m++) nrm.push(nx, 0, nz);
+      const dE = b.x - a.x, dN = b.y - a.y, len = Math.hypot(dE, dN);
+      if (len < 0.01) continue;
+      // outward normal: the side that is not inside the municipality
+      let nx = dN / len, nn = -dE / len;
+      if (inMuni((a.x + b.x) / 2 + nx, (a.y + b.y) / 2 + nn)) { nx = -nx; nn = -nn; }
+      const ta = heightAt(a.x, -a.y) + 0.22, tb = heightAt(b.x, -b.y) + 0.22;
+      const sa = s, sb = s + len;
+      s = sb;
+      // bands from the top: edge line, surface colour, strata
+      const bands = [[0, 0.1, 'hi'], [0.1, 0.55, 'lip']];
+      let prev = 0.55;
+      strata.forEach(([d, c], k) => {
+        bands.push([prev, d, c, k]);
+        prev = d;
+      });
+      for (const [d0, d1, kind, k] of bands) {
+        // strata borders wave a little along the edge (except the top two and the bottom)
+        const w0 = typeof kind === 'string' || d0 <= 0.55 ? 0 : 1, w1 = typeof kind === 'string' || d1 >= PLINTH_DEPTH ? 0 : 1;
+        const wv = (sv, kk, on) => (on ? wave(sv, kk) : 0); // (kind is a string for the top bands: no k)
+        const a0 = ta - d0 - wv(sa, k, w0), b0 = tb - d0 - wv(sb, k, w0);
+        const a1 = ta - d1 - wv(sa, k + 1, w1), b1 = tb - d1 - wv(sb, k + 1, w1);
+        const v = pos.length / 3;
+        pos.push(a.x, a1, -a.y, b.x, b1, -b.y, b.x, b0, -b.y, a.x, a1, -a.y, b.x, b0, -b.y, a.x, a0, -a.y);
+        for (let m = 0; m < 6; m++) nrm.push(nx, 0, -nn);
+        if (typeof kind === 'string') {
+          // vertices 0, 3, 5 are at a, 1, 2, 4 at b; their samples are pushed right after this loop
+          for (let m = 0; m < 6; m++) { col.push(1, 1, 1); lip.push([v + m, samples.length + ([0, 3, 5].includes(m) ? 0 : 1), kind]); }
+        } else {
+          const top = kind, bot = shade(kind, 0.82);
+          for (const c of [bot, bot, top, bot, top, top]) col.push(c.r, c.g, c.b);
+        }
       }
-    }
-  });
-  // underside
-  for (const poly of boundaryM) {
-    const toV = (flat) => { const o = []; for (let i = 0; i < flat.length; i += 2) o.push(v2(flat[i], flat[i + 1])); return o; };
-    const outer = toV(poly[0]), holes = poly.slice(1).map(toV);
-    const all = outer.concat(...holes);
-    for (const t of THREE.ShapeUtils.triangulateShape(outer, holes)) for (const k of t) {
-      pos.push(all[k].x, PLINTH_BOTTOM, -all[k].y); nrm.push(0, -1, 0); col.push(bot.r, bot.g, bot.b);
+      // the surface sample used by this segment's two ends
+      const inx = -nx * 1.5, iny = -nn * 1.5;
+      samples.push({ x: a.x + inx, y: a.y + iny, c: a.c }, { x: b.x + inx, y: b.y + iny, c: b.c });
     }
   }
   const g = new THREE.BufferGeometry();
@@ -266,6 +284,62 @@ function buildPlinth() {
   g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   scene.add(new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })));
+  plinth = { geo: g, lip, samples };
+
+  // underside: the terrain itself, PLINTH_DEPTH lower, cut by the same alpha (green channel of the ground texture)
+  const under = new THREE.Mesh(terrainGeo, new THREE.MeshLambertMaterial({ color: '#4a3b2f', alphaMap: groundTex, alphaTest: 0.05, side: THREE.DoubleSide }));
+  under.position.y = -PLINTH_DEPTH;
+  scene.add(under);
+
+  // soft drop shadow: the outline, blurred, on a plane just under the lowest point, pushed away from the sun
+  const f = meta.frame, W = f.maxE - f.minE, H = f.maxN - f.minN, pad = 0.25;
+  const cv = document.createElement('canvas');
+  cv.width = 1024; cv.height = Math.round(1024 * H / W);
+  const ctx = cv.getContext('2d');
+  const sx = cv.width / (W * (1 + 2 * pad)), ox = f.minE - f.E0 - W * pad, oy = f.maxN - f.N0 + H * pad;
+  ctx.shadowColor = 'rgba(30,40,55,1)';
+  ctx.shadowBlur = 40;
+  ctx.shadowOffsetX = cv.width * 2; // draw the shape off-canvas: only its blurred shadow lands on the canvas
+  ctx.beginPath();
+  for (const poly of boundaryM) for (const r of poly) {
+    for (let i = 0; i < r.length; i += 2) {
+      const x = (r[i] - ox) * sx - cv.width * 2, y = (oy - r[i + 1]) * sx;
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    }
+    ctx.closePath();
+  }
+  ctx.fillStyle = '#000';
+  ctx.fill('evenodd');
+  const tex = new THREE.CanvasTexture(cv);
+  let low = Infinity;
+  for (const pts of rings) for (const p of pts) low = Math.min(low, heightAt(p.x, -p.y));
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(W * (1 + 2 * pad), H * (1 + 2 * pad)),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, opacity: 0.38 }));
+  plane.rotation.x = -Math.PI / 2;
+  plane.position.set(ox + W * (1 + 2 * pad) / 2 - 70, low - PLINTH_DEPTH - 2, -(oy - H * (1 + 2 * pad) / 2) - 55);
+  plane.renderOrder = -1;
+  scene.add(plane);
+}
+// colours of the top band: modelled ground classes, or what the ground texture shows just inside the edge
+function paintPlinthEdge() {
+  if (!plinth) return;
+  const ctx = groundCanvas.getContext('2d', { willReadFrequently: true });
+  const f = meta.frame, s = groundCanvas.scale;
+  const ox = f.minE - f.E0, oy = f.maxN - f.N0;
+  const classColor = ['', 'road', 'pavement', 'green', 'pitch', 'water'];
+  const cols = plinth.samples.map((p) => {
+    if (p.c && state.ground === 'mapa') return new THREE.Color(GROUND_STYLE[classColor[p.c]].color);
+    const d = ctx.getImageData(Math.round((p.x - ox) * s), Math.round((oy - p.y) * s), 1, 1).data;
+    return d[3] ? new THREE.Color(`rgb(${d[0]},${d[1]},${d[2]})`) : new THREE.Color('#8f9a6c');
+  });
+  const white = new THREE.Color('#ffffff');
+  const attr = plinth.geo.attributes.color;
+  for (const [v, k, kind] of plinth.lip) {
+    let c = cols[k] || white;
+    if (kind === 'hi') c = c.clone().lerp(white, 0.55);
+    attr.setXYZ(v, c.r, c.g, c.b);
+  }
+  attr.needsUpdate = true;
 }
 
 // ---------- ground texture ----------
@@ -340,6 +414,7 @@ function drawGround() {
 
   ctx.restore();
   groundTex.needsUpdate = true;
+  paintPlinthEdge();
   invalidate();
 }
 
@@ -485,6 +560,111 @@ function buildBuildings() {
   depth.onBeforeCompile = grow;
   buildingMesh.customDepthMaterial = depth;
   scene.add(buildingMesh);
+}
+
+// ---------- modelled ground (scripts/ground.mjs): carriageway, pavements, green, pitches, water ----------
+// Meshes sit a few cm above the terrain; pavements are raised and edged by kerbs from the AMB 1:1000 map.
+const GROUND_STYLE = {
+  road: { color: '#5d6066', y: 0.05 },
+  pavement: { color: '#cfc6b8', y: 0.2 },
+  green: { color: '#86a35c', y: 0.16 },
+  pitch: { color: '#5f9a6a', y: 0.12 },
+  water: { color: '#58a9cf', y: 0.1 },
+};
+const DETAIL_MAX_DIST = 2200; // kerbs, crossings and markings are hidden beyond this camera distance
+let detailGroup, groundModel;
+async function loadGroundModel() {
+  const [info, buf] = await Promise.all([
+    fetch(DATA + 'ground.json').then((r) => (r.ok ? r.json() : null)),
+    fetch(DATA + 'ground.bin').then((r) => (r.ok ? r.arrayBuffer() : null)),
+  ]).catch(() => [null, null]);
+  if (!info || !buf) return;
+  const group = new THREE.Group();
+  for (const c of info.classes) {
+    if (!c.ni) continue;
+    const st = GROUND_STYLE[c.name];
+    const src = new Int16Array(buf, c.pos, c.nv * 2), idx = new Uint32Array(buf, c.idx, c.ni);
+    const pos = new Float32Array(c.nv * 3);
+    for (let i = 0; i < c.nv; i++) {
+      const x = src[i * 2] / 10, z = -src[i * 2 + 1] / 10;
+      pos[i * 3] = x; pos[i * 3 + 1] = heightAt(x, z) + st.y; pos[i * 3 + 2] = z;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.computeVertexNormals();
+    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: st.color }));
+    m.receiveShadow = true;
+    group.add(m);
+  }
+  groundModel = group;
+  group.visible = state.ground === 'mapa';
+  scene.add(group);
+
+  // kerbs: a 25 cm wide granite strip from road level to pavement level along each MTM kerb line
+  detailGroup = new THREE.Group();
+  const kp = [], kn = [];
+  const yRoad = GROUND_STYLE.road.y, yTop = GROUND_STYLE.pavement.y + 0.03, half = 0.13;
+  for (const flat of info.kerbs) {
+    for (let i = 2; i < flat.length; i += 2) {
+      const ax = flat[i - 2] / 10, az = -flat[i - 1] / 10, bx = flat[i] / 10, bz = -flat[i + 1] / 10;
+      const dx = bx - ax, dz = bz - az, len = Math.hypot(dx, dz);
+      if (len < 0.05) continue;
+      const nx = -dz / len * half, nz = dx / len * half;
+      const ha = heightAt(ax, az), hb = heightAt(bx, bz);
+      const A = [ax + nx, az + nz], B = [bx + nx, bz + nz], C = [bx - nx, bz - nz], D = [ax - nx, az - nz];
+      // top
+      kp.push(A[0], ha + yTop, A[1], B[0], hb + yTop, B[1], C[0], hb + yTop, C[1], A[0], ha + yTop, A[1], C[0], hb + yTop, C[1], D[0], ha + yTop, D[1]);
+      for (let k = 0; k < 6; k++) kn.push(0, 1, 0);
+      // both sides
+      for (const [P, Q, s] of [[A, B, 1], [C, D, -1]]) {
+        const hp = s > 0 ? ha : hb, hq = s > 0 ? hb : ha;
+        kp.push(P[0], hp + yRoad, P[1], Q[0], hq + yRoad, Q[1], Q[0], hq + yTop, Q[1], P[0], hp + yRoad, P[1], Q[0], hq + yTop, Q[1], P[0], hp + yTop, P[1]);
+        for (let k = 0; k < 6; k++) kn.push(s * nx / half, 0, s * nz / half);
+      }
+    }
+  }
+  const kg = new THREE.BufferGeometry();
+  kg.setAttribute('position', new THREE.Float32BufferAttribute(kp, 3));
+  kg.setAttribute('normal', new THREE.Float32BufferAttribute(kn, 3));
+  const kerbMesh = new THREE.Mesh(kg, new THREE.MeshLambertMaterial({ color: '#e2ddd3', side: THREE.DoubleSide }));
+  kerbMesh.receiveShadow = true;
+  detailGroup.add(kerbMesh);
+
+  // white paint: zebra crossings (bars every metre between the two MTM lines) and road markings
+  const wp = [];
+  const yPaint = yRoad + 0.015;
+  const quad = (p) => { // p: 4 [x, z]
+    const h = p.map(([x, z]) => heightAt(x, z) + yPaint);
+    wp.push(p[0][0], h[0], p[0][1], p[1][0], h[1], p[1][1], p[2][0], h[2], p[2][1], p[0][0], h[0], p[0][1], p[2][0], h[2], p[2][1], p[3][0], h[3], p[3][1]);
+  };
+  for (const q of info.crossings) {
+    const P = [0, 1, 2, 3].map((k) => [q[k * 2] / 10, -q[k * 2 + 1] / 10]);
+    const [a, b, c, d] = P; // a->b first line, d->c second line, same direction
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const L = (p, r, t) => [p[0] + (r[0] - p[0]) * t, p[1] + (r[1] - p[1]) * t];
+    for (let s = 0.25; s + 0.5 <= len; s += 1) {
+      const t0 = s / len, t1 = (s + 0.5) / len;
+      quad([L(a, b, t0), L(a, b, t1), L(d, c, t1), L(d, c, t0)]);
+    }
+  }
+  for (const flat of info.paint) {
+    for (let i = 2; i < flat.length; i += 2) {
+      const ax = flat[i - 2] / 10, az = -flat[i - 1] / 10, bx = flat[i] / 10, bz = -flat[i + 1] / 10;
+      const dx = bx - ax, dz = bz - az, len = Math.hypot(dx, dz);
+      if (len < 0.05) continue;
+      const nx = -dz / len * 0.08, nz = dx / len * 0.08;
+      quad([[ax + nx, az + nz], [bx + nx, bz + nz], [bx - nx, bz - nz], [ax - nx, az - nz]]);
+    }
+  }
+  const pg = new THREE.BufferGeometry();
+  pg.setAttribute('position', new THREE.Float32BufferAttribute(wp, 3));
+  pg.computeVertexNormals();
+  const paintMesh = new THREE.Mesh(pg, new THREE.MeshLambertMaterial({ color: '#f1efe9', side: THREE.DoubleSide }));
+  paintMesh.receiveShadow = true;
+  detailGroup.add(paintMesh);
+  scene.add(detailGroup);
+  invalidate(true);
 }
 
 // ---------- trees (LiDAR canopy + infrared orthophoto, see scripts/lidar.mjs) ----------
@@ -662,6 +842,8 @@ function setMode(m) {
 function setGround(g) {
   state.ground = g;
   setSeg('ground', 'ground', g);
+  // the zoning is painted on the terrain texture: hide the modelled ground to show it
+  if (groundModel) groundModel.visible = g === 'mapa';
   drawGround();
   writeHash();
 }
@@ -830,6 +1012,30 @@ function adaptResolution(t) {
   else if (frameAvg < 18 && r < maxRatio) renderer.setPixelRatio(Math.min(maxRatio, r + .25));
 }
 const TRUNKS_MAX_DIST = 1800;
+// The shadow map covers what the camera sees: the whole town from far away, a few hundred metres up close
+// (sharper shadows in the streets). It is redrawn only when the view has moved or zoomed enough.
+const SUN_DIR = new THREE.Vector3(1800, 1500, 1400).normalize();
+let shadowKey = '';
+function fitShadow(dist) {
+  const size = Math.min(3700, Math.max(220, dist * 1.4));
+  const snap = size / 4; // move the shadow area in quarter steps
+  const t = controls.target;
+  const cx = Math.round(t.x / snap) * snap, cz = Math.round(t.z / snap) * snap;
+  const key = `${Math.round(Math.log2(size) * 4)}|${cx}|${cz}`;
+  if (key === shadowKey) return;
+  shadowKey = key;
+  const sz = 2 ** (Math.round(Math.log2(size) * 4) / 4) * 1.25;
+  const cam = sun.shadow.camera;
+  cam.left = -sz; cam.right = sz; cam.top = sz; cam.bottom = -sz;
+  cam.near = 10; cam.far = sz * 2 + 3000;
+  cam.updateProjectionMatrix();
+  const y = heightAt(cx, cz);
+  sun.target.position.set(cx, y, cz);
+  sun.position.set(cx, y, cz).addScaledVector(SUN_DIR, sz + 1500);
+  sun.target.updateMatrixWorld();
+  sun.shadow.normalBias = Math.max(0.3, sz / 1500);
+  renderer.shadowMap.needsUpdate = true;
+}
 function loop(t) {
   requestAnimationFrame(loop);
   if (state.playing) {
@@ -846,6 +1052,8 @@ function loop(t) {
   const tilt = o.polar > .3 ? '2D' : '3D';
   if (tiltEl.textContent !== tilt) tiltEl.textContent = tilt;
   if (treeGroup) treeGroup.children[1].visible = o.dist < TRUNKS_MAX_DIST; // trunks are invisible from far away
+  if (detailGroup) detailGroup.visible = o.dist < DETAIL_MAX_DIST && state.ground === 'mapa';
+  fitShadow(o.dist);
   if (lastT) adaptResolution(t); else lastT = t;
   renderer.render(scene, camera);
 }
@@ -875,10 +1083,12 @@ function loop(t) {
     setGround(state.ground);
     setYear(state.year);
     frameCamera();
-    if (import.meta.env.DEV) window.__app = { renderer, scene, camera };
+    if (import.meta.env.DEV) window.__app = { renderer, scene, camera, controls, meta: () => meta };
     progress('Fet', 1);
     requestAnimationFrame(loop);
     setTimeout(() => $('loader').classList.add('done'), 150);
+    // the detailed ground arrives after the first view is on screen
+    loadGroundModel().catch((e) => console.warn('ground model', e));
   } catch (e) {
     console.error(e);
     progress('No s\'han pogut carregar les dades: ' + e.message, 0);

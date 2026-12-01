@@ -25,7 +25,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); c
 a { color: inherit; }
 button { font: inherit; color: inherit; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-#scene { position: fixed; inset: 0; }
+#scene { position: fixed; inset: 0; background: radial-gradient(120% 90% at 50% 30%, #eef3f7 0%, #dbe4eb 55%, #c6d1db 100%); }
 #scene canvas { display: block; touch-action: none; }
 
 /* ---------- panel ---------- */

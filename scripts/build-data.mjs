@@ -11,6 +11,8 @@ import path from 'node:path';
 import yauzl from 'yauzl';
 import { toUtm, fromUtm } from './utm.mjs';
 import { loadLidar, fitPart, cellsInPolygon, detectTrees } from './lidar.mjs';
+import { fetchMtmLayer, MTM_LAYERS } from './mtm.mjs';
+import { buildGround, pairCrossings, isClosed, CLASSES } from './ground.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..');
 const RAW = path.join(ROOT, 'data/raw');
@@ -142,7 +144,38 @@ log('Boundary (ICGC 1:5000)');
 const munis = await getJson(MUNIS_URL, path.join(RAW, 'municipis-5000.json'));
 const muni = munis.features.find((f) => f.properties.CODIMUNI.startsWith(MUNI_CODE));
 const polysLL = muni.geometry.type === 'Polygon' ? [muni.geometry.coordinates] : muni.geometry.coordinates;
-const boundaryUtm = polysLL.map((poly) => poly.map((ring) => ring.flatMap(([lon, lat]) => toUtm(lon, lat))));
+// The model is cut along this line, so it is smoothed: zigzags under ~1.5 m go (Douglas–Peucker), then corners are
+// rounded (Chaikin, two passes). Everything that is cut (terrain, ground, plinth, trees, kerbs) uses this same line.
+function smoothRing(flat) {
+  let pts = [];
+  for (let i = 0; i < flat.length; i += 2) pts.push([flat[i], flat[i + 1]]);
+  if (pts.length > 1 && Math.hypot(pts[0][0] - pts.at(-1)[0], pts[0][1] - pts.at(-1)[1]) < 0.01) pts.pop();
+  // Douglas–Peucker on the closed ring, anchored at the first point and the one farthest from it
+  const dp = (a, b, keep) => {
+    const [ax, ay] = pts[a], [bx, by] = pts[b % pts.length], dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1e-9;
+    let best = -1, bd = 1.5;
+    for (let i = a + 1; i < b; i++) {
+      const d = Math.abs((pts[i][0] - ax) * dy - (pts[i][1] - ay) * dx) / len;
+      if (d > bd) { bd = d; best = i; }
+    }
+    if (best >= 0) { keep[best] = 1; dp(a, best, keep); dp(best, b, keep); }
+  };
+  let far = 0, fd = 0;
+  pts.forEach((p, i) => { const d = (p[0] - pts[0][0]) ** 2 + (p[1] - pts[0][1]) ** 2; if (d > fd) { fd = d; far = i; } });
+  const keep = new Uint8Array(pts.length); keep[0] = keep[far] = 1;
+  dp(0, far, keep); dp(far, pts.length, keep);
+  pts = pts.filter((_, i) => keep[i]);
+  for (let pass = 0; pass < 2; pass++) {
+    const out = [];
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      out.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25], [a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]);
+    }
+    pts = out;
+  }
+  return pts.flat();
+}
+const boundaryUtm = polysLL.map((poly) => poly.map((ring) => smoothRing(ring.flatMap(([lon, lat]) => toUtm(lon, lat)))));
 const bb = bboxOf(boundaryUtm.flat());
 const frameAround = (m, step) => ({
   minE: Math.floor((bb[0] - m) / step) * step,
@@ -410,6 +443,91 @@ for (const e of osm.elements) {
 }
 log(`  ${osmOut.length} OSM features`);
 
+// ---------- 5b. modelled ground (AMB MTM 1:1000 + Catastro parcels + LiDAR vegetation) ----------
+log('Ground model (AMB MTM 1:1000, Catastro parcels)');
+const mtm = {};
+for (const [k, l] of Object.entries(MTM_LAYERS)) mtm[k] = await fetchMtmLayer(l, srcFrame, RAW, log);
+const xy = (pts) => pts.map((p) => [p[0], p[1]]);
+const mtmLines = (layer, re) => layer.filter((o) => re.test(o.n) && o.g.paths).flatMap((o) => o.g.paths.map(xy));
+const mtmPolys = (layer, re) => layer.filter((o) => re.test(o.n) && o.g.rings).map((o) => o.g.rings.map(xy));
+const cpZip = await download('https://www.catastro.hacienda.gob.es/INSPIRE/CadastralParcels/08/08252-BARBERA%20DEL%20VALLES/A.ES.SDGC.CP.08252.zip', path.join(catDir, 'cp.zip'));
+const cpFile = path.join(catDir, 'A.ES.SDGC.CP.08252.cadastralparcel.gml');
+if (REFRESH || !fs.existsSync(cpFile)) await unzip(cpZip, catDir);
+const parcels = [];
+for (const m of fs.readFileSync(cpFile, 'utf8').matchAll(/<cp:CadastralParcel [\s\S]*?<\/cp:CadastralParcel>/g)) {
+  const rings = [...m[0].matchAll(/<gml:posList[^>]*>([^<]+)<\/gml:posList>/g)].map((x) => {
+    const v = x[1].trim().split(/\s+/).map(Number), r = [];
+    for (let i = 0; i < v.length; i += 2) r.push([v[i], v[i + 1]]);
+    return r;
+  });
+  if (rings.length) parcels.push(rings);
+}
+const fromRel = (flat) => { const r = []; for (let i = 0; i < flat.length; i += 2) r.push([frame.E0 + flat[i] / 10, frame.N0 + flat[i + 1] / 10]); return r; };
+const vegNdvi = 128 + Math.round(0.2 * 127);
+const lg = lidar.g;
+const lowVeg = (x, y) => {
+  const c = Math.floor((x - srcFrame.minE) / 1), r = Math.floor((srcFrame.maxN - y) / 1);
+  if (c < 0 || r < 0 || c >= lg.w || r >= lg.h) return false;
+  const i = r * lg.w + c, hgt = lidar.dsm[i] - lidar.dtm[i];
+  return lidar.ndvi[i] >= vegNdvi && hgt < 1.5;
+};
+const roadLines = mtm.roads;
+const { meshes: ground, classAt } = buildGround(frame, {
+  municipality: boundaryUtm.map((poly) => poly.map((r) => { const o = []; for (let i = 0; i < r.length; i += 2) o.push([r[i], r[i + 1]]); return o; })),
+  blocks: mtmPolys(mtm.builtPolys, /^U_ILLA/),
+  parcels,
+  buildings: partRings.map((rings) => rings.map((r) => { const o = []; for (let i = 0; i < r.length; i += 2) o.push([r[i], r[i + 1]]); return o; })),
+  barriers: mtmLines(roadLines, /^C_(VORERA|VORAL|LIMIT_PAVIMENT|ALTRES_CARRETERES_ASFALTADES|AUTOPISTES_AUTOVIES|TANCA_PROTECCIO_VIAL)$/),
+  axes: mtmLines(roadLines, /^E_EIX_(VIA_URBANA_PAVIMENTADA|CARRETERA|AUTOPISTA_AUTOVIA)$/),
+  ruralAxes: [
+    ...mtmLines(roadLines, /^E_EIX_VIA_URBANA_PAVIMENTADA$/).map((line) => ({ line, half: 2.5 })),
+    ...mtmLines(roadLines, /^E_EIX_CARRETERA$/).map((line) => ({ line, half: 3 })),
+    ...mtmLines(roadLines, /^E_EIX_AUTOPISTA_AUTOVIA$/).map((line) => ({ line, half: 5 })),
+  ],
+  pools: mtmLines(mtm.water, /^H_PISCINA_MARGE_INTERIOR$/).filter(isClosed),
+  osmAreas: osmOut.filter((o) => o.r && ['pitch', 'water', 'park', 'grass'].includes(o.k)).map((o) => ({ k: o.k, rings: o.r.map(fromRel) })),
+}, lowVeg, log);
+// lines: kerbs, road markings, crossings (dm relative to the origin), only inside the municipality
+const inside = (line) => line.every(([x, y]) => inMuni(x, y));
+const relLine = (line) => line.flatMap(([x, y]) => rel(x, y));
+const kerbs = mtmLines(roadLines, /^C_(VORERA|VORAL)$/).filter(inside).map(relLine);
+const paint = mtmLines(roadLines, /^C_LINIA_PINTURA$/).filter(inside).map(relLine);
+const crossings = pairCrossings(mtmLines(roadLines, /^C_PAS_VIANANTS$/).filter(inside)).map((q) => q.flatMap(([x, y]) => rel(x, y)));
+log(`  ${kerbs.length} kerb lines, ${paint.length} road markings, ${crossings.length} crossings`);
+// edge of the model: the boundary every 4 m, with the ground class just inside (for the top of the plinth)
+const edge = boundaryUtm.flatMap((poly) => poly.map((flat) => {
+  const pts = [], cl = [];
+  const n = flat.length / 2;
+  for (let i = 0; i < n; i++) {
+    const ax = flat[i * 2], ay = flat[i * 2 + 1], bx = flat[((i + 1) % n) * 2], by = flat[((i + 1) % n) * 2 + 1];
+    const len = Math.hypot(bx - ax, by - ay), steps = Math.max(1, Math.ceil(len / 4));
+    const nx = -(by - ay) / (len || 1), ny = (bx - ax) / (len || 1);
+    for (let s = 0; s < steps; s++) {
+      const x = ax + ((bx - ax) * s) / steps, y = ay + ((by - ay) * s) / steps;
+      // whichever side is inside the municipality
+      const side = inMuni(x + nx * 1.5, y + ny * 1.5) ? 1 : -1;
+      pts.push(...rel(x, y));
+      cl.push(classAt(x + side * nx * 1.2, y + side * ny * 1.2));
+    }
+  }
+  return { p: pts, c: cl };
+}));
+{
+  // ground.bin: per class Int16 x,y (dm) then Uint32 indices; groundLines.json for the lines
+  const parts = [], dir = [];
+  let off = 0;
+  ground.forEach((o, k) => {
+    const pos = Int16Array.from(o.pos), pad = (4 - (pos.byteLength % 4)) % 4;
+    const idx = Uint32Array.from(o.idx);
+    dir.push({ name: CLASSES[k], pos: off, nv: pos.length / 2, idx: off + pos.byteLength + pad, ni: idx.length });
+    parts.push(Buffer.from(pos.buffer), Buffer.alloc(pad), Buffer.from(idx.buffer));
+    off += pos.byteLength + pad + idx.byteLength;
+  });
+  fs.writeFileSync(path.join(OUT, 'ground.bin'), Buffer.concat(parts));
+  fs.writeFileSync(path.join(OUT, 'ground.json'), JSON.stringify({ classes: dir, kerbs, paint, crossings }));
+  log('  ground:', dir.map((d) => `${d.name} ${d.ni / 3} tris`).join(', '));
+}
+
 // ---------- 6. write ----------
 const meta = {
   name: 'Barberà del Vallès',
@@ -417,6 +535,7 @@ const meta = {
   frame,
   terrain: { nx: mx, ny: my, cell: MESH_CELL, base, minH, maxH },
   boundary: boundaryUtm.map((poly) => poly.map(relRing)),
+  edge,
   uses: ['Residencial', 'Agrari', 'Industrial', 'Oficines', 'Comercial', 'Serveis públics'],
   zones: zoneKeys,
   sources: ['ICGC', 'Catastro', 'AMB', 'OpenStreetMap'],
