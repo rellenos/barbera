@@ -112,9 +112,16 @@ button { font: inherit; color: inherit; }
 .ld-bar { width: 200px; height: 4px; background: rgba(0, 0, 0, .1); border-radius: 2px; overflow: hidden; }
 .ld-bar i { display: block; height: 100%; width: 0; background: #c8102e; transition: width .2s; }
 
-/* ---------- phones: panel becomes a bottom sheet ---------- */
+/* ---------- phones: panel becomes a bottom sheet (peek / half / full), dragged by the handle or the title ---------- */
+.sheet-handle { display: none; }
 @media (max-width: 640px) {
-  #panel { top: auto; bottom: 0; left: 0; right: 0; width: auto; max-height: 46dvh; border-radius: 16px 16px 0 0; padding: 14px 16px calc(12px + env(safe-area-inset-bottom)); gap: 14px; }
+  #panel { top: auto; bottom: 0; left: 0; right: 0; width: auto; height: 46dvh; max-height: none; border-radius: 16px 16px 0 0; padding: 0 16px calc(12px + env(safe-area-inset-bottom)); gap: 14px; transition: height .22s ease; align-content: start; }
+  body.sheet-full #panel { height: calc(100dvh - 56px); }
+  body.sheet-peek #panel { height: calc(96px + env(safe-area-inset-bottom)); overflow: hidden; }
+  body.sheet-dragging #panel { transition: none; }
+  .sheet-handle { display: grid; place-items: center; width: 100%; height: 22px; padding: 8px 0 0; margin-bottom: -8px; border: 0; background: none; touch-action: none; cursor: grab; position: sticky; top: 0; }
+  .sheet-handle span { width: 40px; height: 5px; border-radius: 3px; background: var(--muted); opacity: .45; }
+  #panel header { touch-action: none; }
   #panel h1 { font-size: 26px; }
   #card { top: 10px; left: 10px; right: 10px; width: auto; max-height: 48dvh; z-index: 2; }
   #nav { top: 10px; bottom: auto; right: 10px; gap: 6px; }

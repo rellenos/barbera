@@ -119,7 +119,7 @@ function setupScene() {
   controls.maxPolarAngle = 1.3;
   controls.screenSpacePanning = false;
   controls.zoomToCursor = true;
-  controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
+  controls.touches = { ONE: THREE.TOUCH.PAN, TWO: -1 }; // two fingers: setupTouch() (pinch, twist, tilt)
 
   // golden morning light: a low warm sun from the south-east and a cool sky, so shadows turn bluish
   scene.add(new THREE.HemisphereLight('#c9dcf2', '#7b6b58', 1.05));
@@ -127,7 +127,7 @@ function setupScene() {
   sun = new THREE.DirectionalLight('#ffd6a0', 3.7);
   sun.castShadow = true;
   const s = sun.shadow;
-  s.mapSize.set(4096, 4096);
+  s.mapSize.setScalar(matchMedia('(pointer: coarse)').matches ? 2048 : 4096); // phones: a quarter of the work
   s.camera.left = -3700; s.camera.right = 3700; s.camera.top = 3700; s.camera.bottom = -3700;
   s.camera.near = 100; s.camera.far = 9000;
   s.bias = -0.0004; s.normalBias = 1.5;
@@ -1175,9 +1175,11 @@ async function loadRails() {
 let bridgeGroup, bridgeData = [];
 let bridgesReadyResolve;
 const bridgesReady = new Promise((r) => { bridgesReadyResolve = r; });
-// the deck: straight between the terrain at its ends; a road or foot bridge over a street or a track rises in a
-// smooth crest (a parabola) to leave 5.3 m (4.5 m) free above it. Railway decks stay straight: a railway does
-// not hump (there the road below is in a cutting the 20 m relief cannot show).
+// the deck: straight between the terrain at its ends; a road or foot bridge over a street or a track rises to
+// leave 5 m (4.5 m) free above it: short ramps at both ends and a flat top, not an arch. Railway decks stay
+// straight: a railway does not hump (there the road below is in a cutting the 20 m relief cannot show).
+const RAMP = 0.33; // fraction of the deck taken by each ramp
+const plateau = (t) => { const s = (x) => { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); }; return s(t / RAMP) * s((1 - t) / RAMP); };
 function deckZ(i, t) {
   const b = bridgeData[i], e = b.e;
   if (b.zA === undefined) {
@@ -1185,16 +1187,16 @@ function deckZ(i, t) {
     b.zB = heightAt(e[2] / 10, -e[3] / 10);
     b.crest = 0;
     if (b.k !== 'rail') {
-      const clear = b.k === 'foot' ? 4.5 + 0.6 : 5.3 + 1.2;
+      const clear = b.k === 'foot' ? 4.5 + 0.6 : 5.0 + 1.2;
       for (let k = 0; k < (b.x || []).length; k += 3) {
         const tc = b.x[k + 2] / 1000, lin = b.zA + (b.zB - b.zA) * tc;
         const need = heightAt(b.x[k] / 10, -b.x[k + 1] / 10) + clear - lin;
-        b.crest = Math.max(b.crest, need / (4 * tc * (1 - tc)));
+        b.crest = Math.max(b.crest, need / Math.max(0.35, plateau(tc)));
       }
-      b.crest = Math.min(b.crest, 9);
+      b.crest = Math.min(b.crest, 8);
     }
   }
-  return b.zA + (b.zB - b.zA) * t + b.crest * 4 * t * (1 - t);
+  return b.zA + (b.zB - b.zA) * t + b.crest * plateau(t);
 }
 async function loadBridges() {
   bridgeData = (await fetch(DATA + 'bridges.json').then((r) => (r.ok ? r.json() : [])).catch(() => [])) || [];
@@ -1618,12 +1620,140 @@ function setupNav() {
   renderer.domElement.addEventListener('wheel', () => { anim = null; hideHelp(); }, { passive: true });
   const touch = matchMedia('(pointer: coarse)').matches;
   $('help').textContent = touch
-    ? 'Un dit per moure · dos dits per fer zoom i girar'
+    ? 'Un dit per moure · pessiga per fer zoom · gira dos dits per rotar · llisca dos dits amunt o avall per inclinar'
     : 'Arrossega per moure · clic dret o Ctrl + arrossega per girar i inclinar · roda per fer zoom';
   $('help').hidden = false;
   setTimeout(hideHelp, 7000);
+  setupTouch();
+  setupSheet();
 }
 function hideHelp() { $('help').classList.add('gone'); }
+
+// ---------- two-finger gestures (phones) ----------
+// Like a web map: pinch zooms about the point between the fingers, twisting rotates about it, moving both fingers
+// drags the ground with them; sliding both fingers up or down together tilts. The kind of gesture (move or
+// tilt) is decided by its first few pixels and kept until the fingers lift.
+function setupTouch() {
+  const el = renderer.domElement, pts = new Map();
+  let prev = null, mode = null, acc = 0;
+  const ray = new THREE.Raycaster(), plane = new THREE.Plane(), hit = new THREE.Vector3();
+  const ground = (x, y) => {
+    const r = el.getBoundingClientRect();
+    ray.setFromCamera(new THREE.Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1), camera);
+    plane.set(new THREE.Vector3(0, 1, 0), -controls.target.y);
+    const p = ray.ray.intersectPlane(plane, hit);
+    return p && p.distanceTo(camera.position) < 15000 ? p.clone() : null;
+  };
+  const read = () => {
+    const [a, b] = [...pts.values()];
+    return { cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, d: Math.hypot(b.x - a.x, b.y - a.y), ang: Math.atan2(b.y - a.y, b.x - a.x), ay: a.y, by: b.y };
+  };
+  const rotateAbout = (P, da) => {
+    const c = Math.cos(da), s = Math.sin(da);
+    for (const v of [camera.position, controls.target]) {
+      const x = v.x - P.x, z = v.z - P.z;
+      v.x = P.x + x * c - z * s;
+      v.z = P.z + x * s + z * c;
+    }
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch') return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 2) { prev = read(); mode = null; acc = 0; anim = null; }
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'touch' || !pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size !== 2 || !prev) return;
+    const now = read();
+    const ady = now.ay - prev.ay, bdy = now.by - prev.by;
+    if (!mode) {
+      // both fingers going the same way vertically, fingers side by side, little pinch: tilt
+      acc += Math.abs(ady) + Math.abs(bdy) + Math.abs(now.d - prev.d) * 2 + Math.abs(now.cx - prev.cx);
+      if (acc < 12) return;
+      const sideBySide = Math.abs(Math.cos(now.ang)) > 0.7;
+      mode = sideBySide && ady * bdy > 0 && Math.abs(now.cy - prev.cy) > Math.abs(now.d - prev.d) * 1.5 + Math.abs(now.cx - prev.cx) ? 'tilt' : 'map';
+    }
+    if (mode === 'tilt') {
+      const o = orbitOf();
+      const polar = Math.max(controls.minPolarAngle + 0.001, Math.min(controls.maxPolarAngle, o.polar - (now.cy - prev.cy) * 0.006));
+      camera.position.copy(orbitPosition(controls.target, o.dist, polar, o.azim));
+    } else {
+      // drag: the ground under the old centre goes under the new one
+      const P1 = ground(prev.cx, prev.cy), P2 = ground(now.cx, now.cy);
+      if (P1 && P2) { const d = P1.sub(P2); d.y = 0; camera.position.add(d); controls.target.add(d); }
+      const P = ground(now.cx, now.cy);
+      if (P) {
+        // pinch: zoom about the centre, within the distance limits
+        const dist = camera.position.distanceTo(controls.target);
+        const want = Math.max(controls.minDistance, Math.min(controls.maxDistance, dist * (prev.d / Math.max(1, now.d))));
+        const f = want / dist;
+        if (f !== 1) for (const v of [camera.position, controls.target]) v.sub(P).multiplyScalar(f).add(P);
+        // twist: rotate about the centre
+        let da = now.ang - prev.ang;
+        if (da > Math.PI) da -= 2 * Math.PI;
+        if (da < -Math.PI) da += 2 * Math.PI;
+        rotateAbout(P, -da);
+      }
+    }
+    prev = now;
+    hideHelp();
+    invalidate();
+  });
+  const up = (e) => {
+    if (!pts.delete(e.pointerId)) return;
+    if (pts.size < 2) { prev = null; mode = null; }
+  };
+  el.addEventListener('pointerup', up);
+  el.addEventListener('pointercancel', up);
+}
+
+// ---------- phone bottom sheet: peek (title only), half, full ----------
+// Dragged by the handle or the header and snapping to the nearest height; tapping the handle opens or closes it.
+const isPhone = () => matchMedia('(max-width: 640px)').matches;
+function setSheet(s) {
+  document.body.classList.toggle('sheet-peek', s === 'peek');
+  document.body.classList.toggle('sheet-full', s === 'full');
+}
+const sheetState = () => (document.body.classList.contains('sheet-peek') ? 'peek' : document.body.classList.contains('sheet-full') ? 'full' : 'half');
+function setupSheet() {
+  const sb = $('panel');
+  let startY = 0, startH = 0, dragging = false, moved = false;
+  $('sheet-handle').addEventListener('click', () => { if (!moved) setSheet(sheetState() === 'peek' ? 'half' : 'peek'); });
+  const down = (e) => {
+    if (!isPhone() || e.target.closest('button:not(#sheet-handle), a')) return;
+    dragging = true;
+    moved = false;
+    startY = e.clientY;
+    startH = sb.getBoundingClientRect().height;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+  const move = (e) => {
+    if (!dragging) return;
+    const dy = e.clientY - startY;
+    if (!moved && Math.abs(dy) < 6) return;
+    if (!moved) { moved = true; document.body.classList.add('sheet-dragging'); }
+    sb.style.height = `${Math.min(innerHeight - 40, Math.max(70, startH - dy))}px`;
+  };
+  const up = () => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove('sheet-dragging');
+    if (!moved) return;
+    const h = sb.getBoundingClientRect().height;
+    sb.style.height = '';
+    const peek = $('sheet-handle').offsetHeight + sb.querySelector('header').offsetHeight + 22;
+    const targets = [['peek', peek], ['half', innerHeight * 0.46], ['full', innerHeight - 56]];
+    setSheet(targets.reduce((a, b) => (Math.abs(b[1] - h) < Math.abs(a[1] - h) ? b : a))[0]);
+    setTimeout(() => { moved = false; }, 0); // the click after a drag is not a tap
+  };
+  for (const el of [$('sheet-handle'), sb.querySelector('header')]) {
+    el.addEventListener('pointerdown', down);
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+  }
+}
 
 // keep the view inside the frame and above the ground, moving camera and target together so the view never jumps
 const _d = new THREE.Vector3();
