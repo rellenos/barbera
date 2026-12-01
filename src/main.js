@@ -1,4 +1,4 @@
-// Barberà des de dalt: terrain (ICGC), buildings (Catastro), planning (AMB) and streets (OSM) in a Three.js scene.
+// Barberà des del cel: terrain (ICGC), buildings (Catastro), planning (AMB) and streets (OSM) in a Three.js scene.
 // Scene units are metres. x = easting - E0, z = -(northing - N0), y = height above meta.terrain.base.
 import './style.css';
 import * as THREE from 'three';

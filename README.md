@@ -1,4 +1,4 @@
-# Barberà des de dalt
+# Barberà des del cel
 
 Barberà del Vallès en 3D, construïda amb dades obertes. Eina no oficial.
 
