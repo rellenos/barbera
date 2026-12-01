@@ -564,13 +564,17 @@ function buildBuildings() {
 
 // ---------- modelled ground (scripts/ground.mjs): carriageway, pavements, green, pitches, water ----------
 // Meshes sit a few cm above the terrain; pavements are raised and edged by kerbs from the AMB 1:1000 map.
+// All layers lie at the same height and are stacked with a depth offset (layer order): the base covers
+// everything, the others overlap it, so there are no gaps or steps where they meet. Kerbs give the relief.
+const GROUND_Y = 0.08;
 const GROUND_STYLE = {
-  road: { color: '#5d6066', y: 0.05 },
-  pavement: { color: '#cfc6b8', y: 0.2 },
-  green: { color: '#86a35c', y: 0.16 },
-  pitch: { color: '#5f9a6a', y: 0.12 },
-  water: { color: '#58a9cf', y: 0.1 },
+  base: { color: '#cfc6b8', layer: 0 },
+  road: { color: '#5d6066', layer: 1 },
+  green: { color: '#86a35c', layer: 2 },
+  pitch: { color: '#5f9a6a', layer: 3 },
+  water: { color: '#58a9cf', layer: 4 },
 };
+GROUND_STYLE.pavement = GROUND_STYLE.base; // class name used for the edge of the plinth
 const DETAIL_MAX_DIST = 2200; // kerbs, crossings and markings are hidden beyond this camera distance
 let detailGroup, groundModel;
 async function loadGroundModel() {
@@ -587,13 +591,16 @@ async function loadGroundModel() {
     const pos = new Float32Array(c.nv * 3);
     for (let i = 0; i < c.nv; i++) {
       const x = src[i * 2] / 10, z = -src[i * 2 + 1] / 10;
-      pos[i * 3] = x; pos[i * 3 + 1] = heightAt(x, z) + st.y; pos[i * 3 + 2] = z;
+      pos[i * 3] = x; pos[i * 3 + 1] = heightAt(x, z) + GROUND_Y; pos[i * 3 + 2] = z;
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     g.setIndex(new THREE.BufferAttribute(idx, 1));
     g.computeVertexNormals();
-    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: st.color }));
+    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({
+      color: st.color, polygonOffset: true, polygonOffsetFactor: -st.layer, polygonOffsetUnits: -4 * st.layer,
+    }));
+    m.renderOrder = st.layer;
     m.receiveShadow = true;
     group.add(m);
   }
@@ -604,7 +611,7 @@ async function loadGroundModel() {
   // kerbs: a 25 cm wide granite strip from road level to pavement level along each MTM kerb line
   detailGroup = new THREE.Group();
   const kp = [], kn = [];
-  const yRoad = GROUND_STYLE.road.y, yTop = GROUND_STYLE.pavement.y + 0.03, half = 0.13;
+  const yRoad = GROUND_Y - 0.02, yTop = GROUND_Y + 0.14, half = 0.1;
   for (const flat of info.kerbs) {
     for (let i = 2; i < flat.length; i += 2) {
       const ax = flat[i - 2] / 10, az = -flat[i - 1] / 10, bx = flat[i] / 10, bz = -flat[i + 1] / 10;
@@ -633,7 +640,7 @@ async function loadGroundModel() {
 
   // white paint: zebra crossings (bars every metre between the two MTM lines) and road markings
   const wp = [];
-  const yPaint = yRoad + 0.015;
+  const yPaint = GROUND_Y + 0.02;
   const quad = (p) => { // p: 4 [x, z]
     const h = p.map(([x, z]) => heightAt(x, z) + yPaint);
     wp.push(p[0][0], h[0], p[0][1], p[1][0], h[1], p[1][1], p[2][0], h[2], p[2][1], p[0][0], h[0], p[0][1], p[2][0], h[2], p[2][1], p[3][0], h[3], p[3][1]);
