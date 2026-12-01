@@ -12,10 +12,10 @@ import yauzl from 'yauzl';
 import { toUtm, fromUtm } from './utm.mjs';
 import { loadLidar, fitPart, cellsInPolygon, detectTrees } from './lidar.mjs';
 import { fetchMtmLayer, MTM_LAYERS } from './mtm.mjs';
-import { buildGround, pairCrossings, isClosed, smoothRoad } from './ground.mjs';
+import { buildGround, isClosed } from './ground.mjs';
 import { renderTiles } from './tiles.mjs';
 import { extractKerbs } from './kerbs.mjs';
-import { synthMarkings } from './markings.mjs';
+import { buildStreets } from './streets.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..');
 const RAW = path.join(ROOT, 'data/raw');
@@ -475,7 +475,7 @@ const lowVeg = (x, y) => {
   return lidar.ndvi[i] >= vegNdvi && hgt < 1.5;
 };
 const roadLines = mtm.roads;
-const { grid: surfGrid, surface, surfaceAt } = buildGround(frame, {
+const { grid: surfGrid, surface, surfaceAt, nearBlock } = buildGround(frame, {
   municipality: boundaryUtm.map((poly) => poly.map((r) => { const o = []; for (let i = 0; i < r.length; i += 2) o.push([r[i], r[i + 1]]); return o; })),
   blocks: mtmPolys(mtm.builtPolys, /^U_ILLA/),
   parcels,
@@ -491,20 +491,25 @@ const { grid: surfGrid, surface, surfaceAt } = buildGround(frame, {
   osmAreas: osmOut.filter((o) => o.r).map((o) => ({ k: o.k, rings: o.r.map(fromRel) })),
   osmLines: osmOut.filter((o) => o.l).map((o) => ({ k: o.k, t: o.t, line: fromRel(o.l) })),
 }, lowVeg, log);
-// road markings and crossings (UTM), only inside the municipality; painted into the tiles
+// ground tiles
 const inside = (line) => line.every(([x, y]) => inMuni(x, y));
-const paint = mtmLines(roadLines, /^C_LINIA_PINTURA$/).filter(inside);
-const crossings = pairCrossings(mtmLines(roadLines, /^C_PAS_VIANANTS$/).filter(inside));
-log(`  ${paint.length} road markings, ${crossings.length} crossings`);
 log('Ground tiles');
 fs.rmSync(path.join(OUT, 'ground.bin'), { force: true });
 fs.rmSync(path.join(OUT, 'ground.json'), { force: true });
 const osmRoads = osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$/.test(e.tags.highway))
   .map((e) => ({ tags: e.tags, line: e.geometry.map((p) => toUtm(p.lon, p.lat)) }));
-const roadField = smoothRoad(surfGrid, surface, log);
-const synth = synthMarkings(surfGrid, surface, mtmLines(roadLines, /^E_EIX_(VIA_URBANA_PAVIMENTADA|CARRETERA)$/), osmRoads, log, roadField)
-  .filter(([a, b]) => inMuni(...a) && inMuni(...b));
-const tiles = renderTiles(frame, surfGrid, surface, { crossings, paint: paint.concat(synth) }, path.join(ROOT, 'public/tiles'), log, roadField);
+// streets of standard widths along the road axes, with their markings (replaces the measured carriageway)
+log('Streets');
+const streetAxes = [
+  ...mtmLines(roadLines, /^E_EIX_VIA_URBANA_PAVIMENTADA$/).map((line) => ({ line, kind: 'urban' })),
+  ...mtmLines(roadLines, /^E_EIX_CARRETERA$/).map((line) => ({ line, kind: 'road' })),
+  ...mtmLines(roadLines, /^E_EIX_AUTOPISTA_AUTOVIA$/).map((line) => ({ line, kind: 'motorway' })),
+];
+const streets = buildStreets(surfGrid, surface, nearBlock, streetAxes, osmRoads, log);
+const roadField = streets.road;
+const inside2 = ([a, b]) => inMuni(...a) && inMuni(...b);
+const tiles = renderTiles(frame, surfGrid, surface, { crossings: streets.crossings.filter((q) => q.every(([x, y]) => inMuni(x, y))), paint: streets.paint.filter(inside2) },
+  path.join(ROOT, 'public/tiles'), log, roadField);
 log('Kerbs');
 {
   // kerbs.bin: Uint32 count, then per run Uint32 points and Int16 x, y (dm from the scene origin)

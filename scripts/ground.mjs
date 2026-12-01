@@ -277,7 +277,7 @@ export function buildGround(frame, src, veg, log) {
   const index = (x, y) => { const c = Math.floor(colOf(g, x)), r = Math.floor(rowOf(g, y)); return c < 0 || r < 0 || c >= w || r >= h ? -1 : r * w + c; };
   const classAt = (x, y) => { const i = index(x, y); return i < 0 ? 0 : cls[i]; };
   const surfaceAt = (x, y) => { const i = index(x, y); return i < 0 ? 0 : surface[i]; };
-  return { grid: { w, h, minE: g.minE, maxN: g.maxN, res: RES }, surface, classAt, surfaceAt };
+  return { grid: { w, h, minE: g.minE, maxN: g.maxN, res: RES }, surface, classAt, surfaceAt, nearBlock: near };
 }
 
 // The carriageway as a smooth shape: the road mask of the surface raster has ~1 m notches and bumps (driveways,
