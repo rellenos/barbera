@@ -12,7 +12,7 @@ import yauzl from 'yauzl';
 import { toUtm, fromUtm } from './utm.mjs';
 import { loadLidar, fitPart, cellsInPolygon, detectTrees } from './lidar.mjs';
 import { fetchMtmLayer, MTM_LAYERS } from './mtm.mjs';
-import { buildGround, pairCrossings, isClosed } from './ground.mjs';
+import { buildGround, pairCrossings, isClosed, smoothRoad } from './ground.mjs';
 import { renderTiles } from './tiles.mjs';
 import { extractKerbs } from './kerbs.mjs';
 import { synthMarkings } from './markings.mjs';
@@ -501,13 +501,14 @@ fs.rmSync(path.join(OUT, 'ground.bin'), { force: true });
 fs.rmSync(path.join(OUT, 'ground.json'), { force: true });
 const osmRoads = osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$/.test(e.tags.highway))
   .map((e) => ({ tags: e.tags, line: e.geometry.map((p) => toUtm(p.lon, p.lat)) }));
-const synth = synthMarkings(surfGrid, surface, mtmLines(roadLines, /^E_EIX_(VIA_URBANA_PAVIMENTADA|CARRETERA)$/), osmRoads, log)
+const roadField = smoothRoad(surfGrid, surface, log);
+const synth = synthMarkings(surfGrid, surface, mtmLines(roadLines, /^E_EIX_(VIA_URBANA_PAVIMENTADA|CARRETERA)$/), osmRoads, log, roadField)
   .filter(([a, b]) => inMuni(...a) && inMuni(...b));
-const tiles = renderTiles(frame, surfGrid, surface, { crossings, paint: paint.concat(synth) }, path.join(ROOT, 'public/tiles'), log);
+const tiles = renderTiles(frame, surfGrid, surface, { crossings, paint: paint.concat(synth) }, path.join(ROOT, 'public/tiles'), log, roadField);
 log('Kerbs');
 {
   // kerbs.bin: Uint32 count, then per run Uint32 points and Int16 x, y (dm from the scene origin)
-  const runs = extractKerbs(surfGrid, surface, log).filter((r) => r.every(([x, y]) => inMuni(x, y)));
+  const runs = extractKerbs(surfGrid, surface, log, roadField).filter((r) => r.every(([x, y]) => inMuni(x, y)));
   const parts = [Buffer.from(new Uint32Array([runs.length]).buffer)];
   for (const r of runs) {
     parts.push(Buffer.from(new Uint32Array([r.length]).buffer));

@@ -279,3 +279,69 @@ export function buildGround(frame, src, veg, log) {
   const surfaceAt = (x, y) => { const i = index(x, y); return i < 0 ? 0 : surface[i]; };
   return { grid: { w, h, minE: g.minE, maxN: g.maxN, res: RES }, surface, classAt, surfaceAt };
 }
+
+// The carriageway as a smooth shape: the road mask of the surface raster has ~1 m notches and bumps (driveways,
+// gaps in kerb lines, rasterised barriers). A morphological closing (1 cell) and opening (2 cells) removes them,
+// then a Gaussian blur (sigma 1.6 cells = 0.8 m) makes a field whose 0.5 contour is the edge of the asphalt used
+// by the ground tiles, the 3D kerbs and the road markings alike. Returns a Uint8Array (0..255) over the grid.
+export function smoothRoad(grid, surface, log) {
+  const { w, h } = grid;
+  let a = new Uint8Array(w * h), b = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) a[i] = surface[i] === SURFACE.road ? 1 : 0;
+  // separable square max/min filter (radius R) from src into dst, through tmp
+  const filter = (src, dst, isMax, R) => {
+    const tmp = new Uint8Array(w * h);
+    for (let r = 0; r < h; r++) {
+      const o = r * w;
+      for (let c = 0; c < w; c++) {
+        let v = isMax ? 0 : 1;
+        for (let d = -R; d <= R; d++) {
+          const cc = c + d;
+          const s = cc < 0 || cc >= w ? (isMax ? 0 : 1) : src[o + cc];
+          v = isMax ? (s > v ? s : v) : (s < v ? s : v);
+        }
+        tmp[o + c] = v;
+      }
+    }
+    for (let c = 0; c < w; c++) {
+      for (let r = 0; r < h; r++) {
+        let v = isMax ? 0 : 1;
+        for (let d = -R; d <= R; d++) {
+          const rr = r + d;
+          const s = rr < 0 || rr >= h ? (isMax ? 0 : 1) : tmp[rr * w + c];
+          v = isMax ? (s > v ? s : v) : (s < v ? s : v);
+        }
+        dst[r * w + c] = v;
+      }
+    }
+  };
+  // closing by one cell only (gaps up to ~0.5 m: narrow old-town pavements must survive), opening by two
+  filter(a, b, true, 1); filter(b, a, false, 1); // closing: fill pinholes and small notches
+  filter(a, b, false, 2); filter(b, a, true, 2); // opening: remove bumps and slivers up to ~1 m
+  // Gaussian blur
+  const SIG = 1.6, KR = 4;
+  const k = []; let ks = 0;
+  for (let d = -KR; d <= KR; d++) { const v = Math.exp(-(d * d) / (2 * SIG * SIG)); k.push(v); ks += v; }
+  const kn = k.map((v) => v / ks);
+  const hb = new Float32Array(w * h);
+  for (let r = 0; r < h; r++) {
+    const o = r * w;
+    for (let c = 0; c < w; c++) {
+      let s = 0;
+      for (let d = -KR; d <= KR; d++) { const cc = Math.min(w - 1, Math.max(0, c + d)); s += a[o + cc] * kn[d + KR]; }
+      hb[o + c] = s;
+    }
+  }
+  const out = new Uint8Array(w * h);
+  for (let c = 0; c < w; c++) {
+    for (let r = 0; r < h; r++) {
+      let s = 0;
+      for (let d = -KR; d <= KR; d++) { const rr = Math.min(h - 1, Math.max(0, r + d)); s += hb[rr * w + c] * kn[d + KR]; }
+      out[r * w + c] = Math.round(s * 255);
+    }
+  }
+  let n = 0;
+  for (let i = 0; i < w * h; i++) if (out[i] >= 128) n++;
+  log(`  smoothed carriageway: ${(n * grid.res * grid.res / 1e4).toFixed(1)} ha`);
+  return out;
+}

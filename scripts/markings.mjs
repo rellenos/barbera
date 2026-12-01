@@ -10,13 +10,13 @@ const STEP = 2; // m between width samples along the axis
 const DASH = 3, GAP = 4.5; // m
 const END_TRIM = 7; // m kept clear at each end of an axis (junctions)
 
-export function synthMarkings(grid, surface, axes, osmWays, log) {
+export function synthMarkings(grid, surface, axes, osmWays, log, road) {
   const { w, h, res, minE, maxN } = grid;
   const at = (x, y) => {
     const c = Math.floor((x - minE) / res), r = Math.floor((maxN - y) / res);
-    return c < 0 || r < 0 || c >= w || r >= h ? 0 : surface[r * w + c];
+    return c < 0 || r < 0 || c >= w || r >= h ? 0 : road[r * w + c] >= 128 ? 1 : 0;
   };
-  const isRoad = (v) => v === SURFACE.road || v === SURFACE.paint;
+  const isRoad = (v) => v === 1; // see 'at' below: 1 where the smoothed carriageway field is over 0.5
   // OSM road segments in a grid index, with their tags
   const CELL = 50, index = new Map();
   for (const way of osmWays) {

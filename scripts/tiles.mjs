@@ -61,11 +61,20 @@ function fillPoly(buf, W, H, ring, toPx, set) {
  * @param grid { w, h, minE, maxN, res } of the surface raster
  * @param surface Uint8Array surface codes
  * @param vec { crossings: [[a, b, c, d] UTM], paint: [[[x, y], ...]] UTM }
+ * @param road Uint8Array smoothed carriageway field (ground.mjs smoothRoad): its 0.5 contour is the asphalt edge
  */
-export function renderTiles(frame, grid, surface, vec, outDir, log) {
+export function renderTiles(frame, grid, surface, vec, outDir, log, road) {
   fs.rmSync(outDir, { recursive: true, force: true });
   const { w, h, res } = grid;
   const at = (c, r) => (c < 0 || r < 0 || c >= w || r >= h ? 0 : surface[r * w + c]);
+  // the road field, bilinear between cell centres (gc, gr in cell units)
+  const rf = (c, r) => (c < 0 || r < 0 || c >= w || r >= h ? 0 : road[r * w + c]);
+  const field = (gc, gr) => {
+    const c0 = Math.floor(gc), r0 = Math.floor(gr), fx = gc - c0, fy = gr - r0;
+    return ((rf(c0, r0) * (1 - fx) + rf(c0 + 1, r0) * fx) * (1 - fy) + (rf(c0, r0 + 1) * (1 - fx) + rf(c0 + 1, r0 + 1) * fx) * fy) / 255;
+  };
+  // class of a cell with the carriageway taken from the smoothed field
+  const atS = (c, r) => { const v = at(c, r); const isR = rf(c, r) >= 128; return isR ? SURFACE.road : (v === SURFACE.road ? SURFACE.pavement : v); };
   const W = frame.maxE - frame.minE, H = frame.maxN - frame.minN;
   const N = TILE_PX, N2 = N * 2;
   const rgb = new Float32Array(N * N * 3), cov = new Uint8Array(N2 * N2), out = new Uint8Array(N * N), cls = new Uint8Array(N * N);
@@ -121,7 +130,7 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
       for (let py = 0; py < N; py++) for (let px = 0; px < N; px++) {
         const E = e0 + (px + 0.5) * p, Nn = n0 - (py + 0.5) * p;
         // the two strongest classes around the pixel and how far the pixel is from the edge between them
-        let A = 0, Bc = 0, wA = 0, wB = 0;
+        let A = 0, Bc = 0, wA = 0, wB = 0, roadCov = -1;
         if (!k) {
           // Gaussian vote of the 4x4 nearest cells, weighted by their distance to the exact pixel position:
           // the contour of a blurred class field, so edges come out straight or round, not in 0.5 m steps
@@ -129,8 +138,10 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
           const c0 = Math.floor(gc) - 1, r0 = Math.floor(gr) - 1;
           for (let t = 0; t < 4; t++) { wx[t] = Math.exp(-((c0 + t - gc) ** 2) * G); wy[t] = Math.exp(-((r0 + t - gr) ** 2) * G); }
           let n = 0;
+          // vote among the other classes only; the carriageway comes from the smoothed field below
           for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
-            const c = at(c0 + i, r0 + j);
+            let c = at(c0 + i, r0 + j);
+            if (c === SURFACE.road) c = SURFACE.pavement; // under a removed bump of road: pavement
             if (seen[c] !== stamp) { seen[c] = stamp; votes[c] = 0; touched[n++] = c; }
             votes[c] += wx[i] * wy[j];
           }
@@ -139,18 +150,24 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
             if (v > wA) { Bc = A; wB = wA; A = c; wA = v; } else if (v > wB) { Bc = c; wB = v; }
           }
           stamp++;
+          // road coverage: distance to the 0.5 contour of the field, in pixels, from the field's gradient
+          const f = field(gc, gr);
+          const fx = (field(gc + 0.5, gr) - field(gc - 0.5, gr)), fy = (field(gc, gr + 0.5) - field(gc, gr - 0.5));
+          const grad = Math.hypot(fx, fy) * (p / res); // per pixel
+          roadCov = grad > 1e-4 ? Math.max(0, Math.min(1, 0.5 + (f - 0.5) / grad)) : (f >= 0.5 ? 1 : 0);
         } else {
           // coarse levels: majority over k x k samples of the pixel footprint
           votes.fill(0);
           for (let sy = 0; sy < k; sy++) for (let sx = 0; sx < k; sx++) {
             const ee = e0 + (px + (sx + 0.5) / k) * p, nn = n0 - (py + (sy + 0.5) / k) * p;
-            votes[at(Math.floor((ee - grid.minE) / res), Math.floor((grid.maxN - nn) / res))]++;
+            votes[atS(Math.floor((ee - grid.minE) / res), Math.floor((grid.maxN - nn) / res))]++;
           }
           for (let c = 0; c < 32; c++) { const v = votes[c]; if (v > wA) { Bc = A; wB = wA; A = c; wA = v; } else if (v > wB) { Bc = c; wB = v; } }
         }
         const o = (py * N + px) * 3;
-        cls[py * N + px] = A;
-        if (!A) { rgb[o] = -1; continue; } // outside: transparent
+        const rq = roadCov < 0 ? 0 : q8(roadCov);
+        if (!A && rq < 0.5) { cls[py * N + px] = 0; rgb[o] = -1; continue; } // outside: transparent
+        if (!A) A = SURFACE.pavement;
         any = true;
         let r = COL[A][0], g = COL[A][1], b = COL[A][2];
         const mix = (col, t) => { r += (col[0] - r) * t; g += (col[1] - g) * t; b += (col[2] - b) * t; };
@@ -164,6 +181,9 @@ export function renderTiles(frame, grid, surface, vec, outDir, log) {
             mix(COL[Bc], q8(Math.min(0.5, wB / (wA + wB))));
           }
         }
+        if (rq > 0) mix(COL[SURFACE.road], rq); // the carriageway over the rest, anti-aliased
+        if (rq >= 0.5) A = SURFACE.road;
+        cls[py * N + px] = A;
         if (paintHere && A === SURFACE.road) {
           const i2 = py * 2 * N2 + px * 2, c4 = cov[i2] + cov[i2 + 1] + cov[i2 + N2] + cov[i2 + N2 + 1];
           if (c4) mix(COL[SURFACE.paint], c4 / 4);

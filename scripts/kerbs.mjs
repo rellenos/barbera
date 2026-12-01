@@ -45,7 +45,7 @@ function simplifyLine(pts, tol) {
   return pts.filter((_, i) => keep[i]);
 }
 
-export function extractKerbs(grid, surface, log) {
+export function extractKerbs(grid, surface, log, road) {
   const { w, h, res, minE, maxN } = grid;
   const at = (c, r) => (c < 0 || r < 0 || c >= w || r >= h ? 0 : surface[r * w + c]);
   const side = (v) => v === SURFACE.pavement || v === SURFACE.green || v === SURFACE.pitch || v === SURFACE.plaza;
@@ -58,20 +58,15 @@ export function extractKerbs(grid, surface, log) {
   const toM = (c0, r0) => ([gx, gy]) => [minE + (c0 + gx) * res, maxN - (r0 + gy) * res];
   for (let tr = 0; tr * TILE < h; tr++) for (let tc = 0; tc * TILE < w; tc++) {
     const c0 = tc * TILE - 1, r0 = tr * TILE - 1;
-    // separable Gaussian blur of the road mask over the window (rows first, two extra rows for the column pass)
+    // the smoothed carriageway field (the same edge as the ground tiles)
     let anyRoad = false;
-    for (let y = -2; y < N + 2; y++) for (let x = 0; x < N; x++) {
-      let s = 0;
-      for (let d = -2; d <= 2; d++) if (at(c0 + x + d, r0 + y) === SURFACE.road) s += k[d + 2];
-      tmp[(y + 2) * N + x] = s / ks;
-      if (s) anyRoad = true;
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const c = c0 + x, r = r0 + y;
+      const v = c < 0 || r < 0 || c >= w || r >= h ? 0 : road[r * w + c] / 255;
+      vals[y * N + x] = v;
+      if (v > 0.5) anyRoad = true;
     }
     if (!anyRoad) continue;
-    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-      let s = 0;
-      for (let d = -2; d <= 2; d++) s += tmp[(y + 2 + d) * N + x] * k[d + 2];
-      vals[y * N + x] = s / ks;
-    }
     const [mp] = contour(vals);
     // d3 pixel x covers [x, x + 1]: cell centre at x + 0.5; the tile spans [1, N - 1] in contour coordinates
     const m = toM(c0 - 0.5 + 0.5, r0 - 0.5 + 0.5);
@@ -92,8 +87,11 @@ export function extractKerbs(grid, surface, log) {
         const cl = at(Math.floor((mx + nx - minE) / res), Math.floor((maxN - my - ny) / res));
         const cr = at(Math.floor((mx - nx - minE) / res), Math.floor((maxN - my + ny) / res));
         // road on the left of a -> b
+        const roadAt = (x, y) => { const c = Math.floor((x - minE) / res), r = Math.floor((maxN - y) / res); return c >= 0 && r >= 0 && c < w && r < h && road[r * w + c] >= 128; };
+        const sideAt = (cls) => side(cls) || cls === SURFACE.road; // a removed bump of road is pavement now
+        const rl = roadAt(mx + nx, my + ny), rr = roadAt(mx - nx, my - ny);
         let ok = 0;
-        if (cl === SURFACE.road && side(cr)) ok = 1; else if (cr === SURFACE.road && side(cl)) ok = -1;
+        if (rl && !rr && sideAt(cr)) ok = 1; else if (rr && !rl && sideAt(cl)) ok = -1;
         if (!ok) { flush(); continue; }
         if (run && ok !== dir) flush(); // runs are reversed at the end if the road is on their right
         if (!run) { run = [a]; dir = ok; }
