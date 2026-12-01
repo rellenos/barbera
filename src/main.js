@@ -601,10 +601,15 @@ function setupTiles() {
     return `${import.meta.env.BASE_URL}tiles/${z}/${x}_${y}.png`;
   };
   function makeMesh(z, x, y) {
-    const b = bounds(z, x, y), n = TILE_SEG, pos = [], uv = [], uv1 = [], idx = [];
+    const b = bounds(z, x, y), n = TILE_SEG, pos = [], nrm = [], uv = [], uv1 = [], idx = [];
     for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) {
       const px = b.xa + (b.S * i) / n, pz = b.za + (b.S * j) / n;
       pos.push(px, heightAt(px, pz), pz);
+      // normal from the relief itself (not from the tile's own triangles), so the shading is continuous
+      // across tiles and levels instead of each tile looking like a cushion
+      const e = 10, gx = (heightAt(px + e, pz) - heightAt(px - e, pz)) / (2 * e), gz = (heightAt(px, pz + e) - heightAt(px, pz - e)) / (2 * e);
+      const l = Math.hypot(gx, 1, gz);
+      nrm.push(-gx / l, 1 / l, -gz / l);
       uv.push(i / n, 1 - j / n);
       uv1.push((px - x0g) / W, 1 - (pz - zNg) / H);
     }
@@ -621,6 +626,7 @@ function setupTiles() {
     const base = pos.length / 3;
     edge.forEach((v) => {
       pos.push(pos[v * 3], pos[v * 3 + 1] - 1.5, pos[v * 3 + 2]);
+      nrm.push(nrm[v * 3], nrm[v * 3 + 1], nrm[v * 3 + 2]);
       uv.push(uv[v * 2], uv[v * 2 + 1]);
       uv1.push(uv1[v * 2], uv1[v * 2 + 1]);
     });
@@ -632,8 +638,8 @@ function setupTiles() {
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
     g.setAttribute('uv1', new THREE.Float32BufferAttribute(uv1, 2));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
     g.setIndex(idx);
-    g.computeVertexNormals();
     const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ alphaTest: 0.5, side: THREE.DoubleSide }));
     m.receiveShadow = true;
     m.userData = { z, x, y, src: null };
