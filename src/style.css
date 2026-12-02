@@ -134,3 +134,7 @@ button { font: inherit; color: inherit; }
 
 /* public transport line card */
 .line-badge { display: inline-block; padding: 2px 9px; border-radius: 6px; color: #fff; font-size: 18px; text-shadow: 0 1px 1px rgba(0, 0, 0, .35); }
+.cat-dot { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 11px; vertical-align: -4px; }
+#card .src { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
+#card .lines { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+#card .lines .line-badge { font-size: 14px; text-decoration: none; font-weight: 600; }

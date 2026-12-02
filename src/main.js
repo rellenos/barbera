@@ -55,7 +55,7 @@ const ROAD_W = { hw1: 20, hw2: 13, hw3: 8.5, hw4: 5, hwp: 7 };
 
 // ---------- state ----------
 const state = {
-  mode: 'real', ground: 'mapa', year: 2026, playing: false, selected: -1, trees: true, transit: true,
+  mode: 'real', ground: 'mapa', year: 2026, playing: false, selected: -1, trees: true, transit: true, places: true, stops: true,
 };
 let meta, terrain, bdata, zones = [], osm = [], treeData = new Float32Array(0), treeGroup;
 let renderer, scene, camera, controls, sun, groundTex, groundCanvas, buildingMesh, buildingMat;
@@ -1456,6 +1456,114 @@ function showLineCard(line) {
   card.querySelector('.close').onclick = () => { card.hidden = true; };
 }
 
+// ---------- places and bus stops (scripts/places.mjs) ----------
+// places.json: [{ n, c (category), s (sources), x, y, h (dm; h = height of the pin over the ground), wd }];
+// stops.json: [{ n, x, y, l: [[line, colour, id]] }]. Each place is a pin of the colour of its category with an
+// icon, the same size on screen at any distance, on a thin stem down to the ground; bus stops are smaller
+// round pins, shown near the camera.
+const PLACE_CATS = {
+  admin: ['#3b5bdb', '🏛️', 'Administració'], seguretat: ['#1c3d7a', '🚓', 'Seguretat'], salut: ['#d6336c', '✚', 'Salut'],
+  educacio: ['#e8890c', '🎓', 'Educació'], cultura: ['#9c36b5', '🎭', 'Cultura'], esport: ['#2b8a3e', '⚽', 'Esport'],
+  comerc: ['#e8590c', '🛒', 'Comerç'], patrimoni: ['#8d5524', '🏰', 'Patrimoni'], transport: ['#1098ad', '🚆', 'Transport'],
+  infra: ['#495057', '⚙️', 'Infraestructures'], industria: ['#5f3dc4', '🏭', 'Polígon industrial'], parc: ['#37b24d', '🌳', 'Parc'],
+};
+let placeGroup, stopGroup;
+const PIN_SIZE = 0.044, STOP_SIZE = 0.027, STOPS_MAX_DIST = 1500;
+function pinTexture(color, glyph, round = false) {
+  const c = document.createElement('canvas');
+  c.width = 128; c.height = round ? 128 : 160;
+  const g = c.getContext('2d');
+  g.fillStyle = color; g.strokeStyle = '#ffffff'; g.lineWidth = 7;
+  g.beginPath();
+  if (round) g.arc(64, 64, 56, 0, Math.PI * 2);
+  else { g.arc(64, 60, 54, Math.PI * 0.78, Math.PI * 2.22); g.lineTo(64, 154); g.closePath(); }
+  g.shadowColor = 'rgba(0,0,0,.35)'; g.shadowBlur = 8;
+  g.fill(); g.shadowBlur = 0; g.stroke();
+  g.fillStyle = '#ffffff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `${round ? 64 : 58}px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif`;
+  g.fillText(glyph, 64, round ? 68 : 64);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+async function loadPlaces() {
+  const [places, stops] = await Promise.all(['places.json', 'stops.json'].map((f) => fetch(DATA + f).then((r) => (r.ok ? r.json() : [])).catch(() => [])));
+  const mats = {};
+  const stem = [], stemCol = [];
+  placeGroup = new THREE.Group();
+  for (const p of places) {
+    const [color, glyph] = PLACE_CATS[p.c] || PLACE_CATS.infra;
+    mats[p.c] = mats[p.c] || new THREE.SpriteMaterial({ map: pinTexture(color, glyph), depthWrite: false, sizeAttenuation: false });
+    const x = p.x / 10, z = -p.y / 10, g = heightAt(x, z), y = g + p.h / 10;
+    const s = new THREE.Sprite(mats[p.c]);
+    s.center.set(0.5, 0);
+    s.scale.set(PIN_SIZE, PIN_SIZE * 1.25, 1);
+    s.position.set(x, y, z);
+    s.renderOrder = 3;
+    s.userData.place = p;
+    placeGroup.add(s);
+    const col = new THREE.Color(color);
+    stem.push(x, g, z, x, y, z);
+    stemCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
+  }
+  const sg = new THREE.BufferGeometry();
+  sg.setAttribute('position', new THREE.Float32BufferAttribute(stem, 3));
+  sg.setAttribute('color', new THREE.Float32BufferAttribute(stemCol, 3));
+  placeGroup.add(new THREE.LineSegments(sg, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.7 })));
+  placeGroup.visible = state.places;
+  scene.add(placeGroup);
+  // bus stops
+  stopGroup = new THREE.Group();
+  const stopMat = new THREE.SpriteMaterial({ map: pinTexture('#d92d20', '🚌', true), depthWrite: false, sizeAttenuation: false });
+  const st = [];
+  for (const p of stops) {
+    const x = p.x / 10, z = -p.y / 10, g = heightAt(x, z), y = g + 3.2;
+    const s = new THREE.Sprite(stopMat);
+    s.center.set(0.5, 0);
+    s.scale.set(STOP_SIZE, STOP_SIZE, 1);
+    s.position.set(x, y, z);
+    s.renderOrder = 2;
+    s.userData.stop = p;
+    stopGroup.add(s);
+    st.push(x, g, z, x, y, z);
+  }
+  const sg2 = new THREE.BufferGeometry();
+  sg2.setAttribute('position', new THREE.Float32BufferAttribute(st, 3));
+  stopGroup.add(new THREE.LineSegments(sg2, new THREE.LineBasicMaterial({ color: '#d92d20', transparent: true, opacity: 0.6 })));
+  stopGroup.visible = state.stops;
+  scene.add(stopGroup);
+  $('places-count').textContent = places.length;
+  $('stops-count').textContent = stops.length;
+  invalidate(true);
+}
+function setPlaces(on) { state.places = on; $('places').checked = on; if (placeGroup) placeGroup.visible = on; invalidate(true); }
+function setStops(on) { state.stops = on; $('stops').checked = on; invalidate(true); }
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+function showPlaceCard(p) {
+  const [color, glyph, label] = PLACE_CATS[p.c] || PLACE_CATS.infra;
+  const card = $('card');
+  card.innerHTML = `
+    <button class="close" aria-label="Tanca">×</button>
+    <h3>${esc(p.n)}</h3>
+    <p class="kind"><span class="cat-dot" style="background:${color}">${glyph}</span> ${label}</p>
+    <p class="src">Fonts: ${p.s.map(esc).join(' · ')}</p>
+    ${p.wd ? `<a class="ext" href="https://www.wikidata.org/wiki/${p.wd}" target="_blank" rel="noopener">Wikidata ↗</a>` : ''}`;
+  card.hidden = false;
+  card.querySelector('.close').onclick = () => { card.hidden = true; };
+}
+function showStopCard(p) {
+  const card = $('card');
+  card.innerHTML = `
+    <button class="close" aria-label="Tanca">×</button>
+    <h3>${esc(p.n)}</h3>
+    <p class="kind">Parada d'autobús</p>
+    <p class="lines">${p.l.map(([n, c, id]) => `<a class="line-badge" style="background:${c}" href="https://xarxa.deiyx.cat/#linia=${encodeURIComponent(id)}" target="_blank" rel="noopener">${esc(n)}</a>`).join(' ')}</p>
+    <p class="src">Línies i parades: Xarxa (ATM)</p>`;
+  card.hidden = false;
+  card.querySelector('.close').onclick = () => { card.hidden = true; };
+}
+
 // ---------- trees (LiDAR canopy + infrared orthophoto, see scripts/lidar.mjs) ----------
 // trees.bin: Float32 [x, y (m, E/N from the origin), ground z, height, crown radius] per tree
 function buildTrees() {
@@ -1635,6 +1743,9 @@ function setupPicking() {
       || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
     ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
     ray.setFromCamera(ptr, camera);
+    const pin = [placeGroup && placeGroup.visible ? placeGroup : null, stopGroup && stopGroup.visible ? stopGroup : null].filter(Boolean)
+      .flatMap((g) => ray.intersectObjects(g.children.filter((o) => o.isSprite), false)).sort((a, b) => a.distance - b.distance)[0];
+    if (pin) { select(-1); return pin.object.userData.place ? showPlaceCard(pin.object.userData.place) : showStopCard(pin.object.userData.stop); }
     const hit = ray.intersectObject(buildingMesh)[0];
     const tube = transitGroup && transitGroup.visible ? ray.intersectObjects(transitGroup.children, false)[0] : null;
     if (tube && (!hit || tube.distance < hit.distance)) { select(-1); return showLineCard(tube.object.userData.line); }
@@ -1693,6 +1804,8 @@ function setupUI() {
   $('play').addEventListener('click', () => (state.playing ? stopPlay() : startPlay()));
   $('trees').addEventListener('change', (e) => setTrees(e.target.checked));
   $('transit').addEventListener('change', (e) => setTransit(e.target.checked));
+  $('places').addEventListener('change', (e) => setPlaces(e.target.checked));
+  $('stops').addEventListener('change', (e) => setStops(e.target.checked));
 }
 let playT0 = 0, playFrom = 0;
 const PLAY_FROM = 1900, PLAY_SECONDS = 14;
@@ -2006,6 +2119,7 @@ function loop(t) {
   if (kerbMesh) kerbMesh.visible = o.dist < KERB_MAX_DIST && state.ground === 'mapa';
   if (railMesh) railMesh.visible = o.dist < KERB_MAX_DIST && state.ground === 'mapa';
   if (signalGroup) signalGroup.visible = o.dist < KERB_MAX_DIST;
+  if (stopGroup) stopGroup.visible = state.stops && o.dist < STOPS_MAX_DIST;
   fitShadow(o.dist);
   if (lastT) adaptResolution(t); else lastT = t;
   if (tileLayer) tileLayer.update();
@@ -2036,6 +2150,7 @@ function loop(t) {
     loadBridges().catch((e) => console.warn('bridges', e));
     loadSignals().catch((e) => console.warn('signals', e));
     loadTransit().catch((e) => console.warn('transit', e));
+    loadPlaces().catch((e) => console.warn('places', e));
     setupUI();
     setupPicking();
     setupNav();

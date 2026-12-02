@@ -19,6 +19,7 @@ import { buildStreets, findRoundabouts } from './streets.mjs';
 import { extendBoundary } from './boundary.mjs';
 import { buildBridges, bridgeAt, cutAtBridges } from './bridges.mjs';
 import { buildTransit } from './transit.mjs';
+import { buildPlaces, buildStops } from './places.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..');
 const RAW = path.join(ROOT, 'data/raw');
@@ -685,7 +686,78 @@ log('Transport lines (Xarxa)');
   }
   fs.writeFileSync(path.join(OUT, 'xarxa.json'), JSON.stringify(out));
   log(`  xarxa.json: ${out.length} lines`);
+  if (index) {
+    const stops = buildStops(index, toUtm, inMuni, log);
+    fs.writeFileSync(path.join(OUT, 'stops.json'), JSON.stringify(stops.map((t) => ({ ...t, x: dm(t.x - frame.E0), y: dm(t.y - frame.N0) }))));
+  }
 }
+
+// ---------- places: public buildings, services, infrastructure (scripts/places.mjs) ----------
+log('Places (OSM, Generalitat, Wikidata)');
+{
+  const cached = async (name, fetcher) => {
+    const file = path.join(RAW, name);
+    if (!REFRESH && fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
+    try { const j = await fetcher(); fs.writeFileSync(file, JSON.stringify(j)); return j; } catch (e) {
+      log('   ' + name + ' failed:', e.message);
+      return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+    }
+  };
+  const POI_QUERY = `[out:json][timeout:90][bbox:${south},${west},${north},${east}];
+(
+  nwr["amenity"~"^(townhall|school|college|kindergarten|hospital|clinic|doctors|library|police|fire_station|post_office|marketplace|community_centre|social_centre|theatre|arts_centre|cinema|place_of_worship|courthouse|bus_station|social_facility|childcare|music_school|events_venue)$"];
+  nwr["leisure"~"^(sports_centre|stadium|swimming_pool)$"]["name"];
+  nwr["railway"="station"]; nwr["shop"="mall"]; nwr["landuse"="cemetery"];
+  nwr["man_made"~"^(water_tower|wastewater_plant|water_works)$"]; nwr["power"="substation"]["name"];
+  nwr["tourism"~"^(museum|attraction)$"]; nwr["historic"]; nwr["office"="government"];
+);
+out center tags;`;
+  const osmPoi = await cached('osm-poi.json', async () => {
+    for (const url of [...OVERPASS, 'https://maps.mail.ru/osm/tools/overpass/api/interpreter']) {
+      try {
+        const res = await fetch(url, { method: 'POST', headers: { 'User-Agent': UA, 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(POI_QUERY), signal: AbortSignal.timeout(150000) });
+        if (res.ok) return await res.json();
+      } catch { /* next mirror */ }
+    }
+    throw new Error('all Overpass servers failed');
+  });
+  const gencat = await cached('gencat-equipaments.json', async () => {
+    const u = 'https://analisi.transparenciacatalunya.cat/resource/8gmd-gz7i.json?' + new URLSearchParams({ $where: "poblacio = 'Barberà del Vallès'", $limit: '1000' });
+    const res = await fetch(u, { headers: { 'User-Agent': UA } });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  });
+  const wikidata = await cached('wikidata-barbera.json', async () => {
+    const q = 'SELECT ?item ?itemLabel ?coord WHERE { ?item wdt:P131 wd:Q13916 ; wdt:P625 ?coord . SERVICE wikibase:label { bd:serviceParam wikibase:language "ca,es,en". } }';
+    const res = await fetch('https://query.wikidata.org/sparql?' + new URLSearchParams({ query: q }), { headers: { 'User-Agent': UA, Accept: 'application/sparql-results+json' } });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  });
+  const src = {
+    osm: [...(osmPoi?.elements || []), ...osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags?.name && (e.tags.leisure || e.tags.amenity))]
+      .filter((e) => e.tags).map((e) => ({ tags: e.tags, lon: e.lon ?? e.center?.lon ?? (e.geometry && e.geometry.reduce((a, g) => a + g.lon, 0) / e.geometry.length), lat: e.lat ?? e.center?.lat ?? (e.geometry && e.geometry.reduce((a, g) => a + g.lat, 0) / e.geometry.length) })).filter((e) => e.lat != null),
+
+    gen: (gencat || []).filter((e) => e.poblacio === 'Barberà del Vallès'),
+    wd: (wikidata?.results?.bindings || []).map((b) => {
+      const m = /Point\(([-\d.]+) ([-\d.]+)\)/.exec(b.coord.value);
+      return m && { id: b.item.value.split('/').pop(), label: b.itemLabel.value, lon: +m[1], lat: +m[2] };
+    }).filter(Boolean),
+  };
+  // the tallest thing within 12 m (LiDAR surface minus terrain), so the pin floats over the roof
+  const top = (x, y) => {
+    let best = 0;
+    for (let dy = -12; dy <= 12; dy += 3) for (let dx = -12; dx <= 12; dx += 3) {
+      const c = Math.floor(x + dx - srcFrame.minE), r = Math.floor(srcFrame.maxN - (y + dy));
+      if (c < 0 || r < 0 || c >= lidar.g.w || r >= lidar.g.h) continue;
+      const v = lidar.dsm[r * lidar.g.w + c] - demAt(x + dx, y + dy);
+      if (Number.isFinite(v) && v < 120) best = Math.max(best, v);
+    }
+    return best;
+  };
+  const places = buildPlaces(src, toUtm, inMuni, top, log);
+  fs.writeFileSync(path.join(OUT, 'places.json'), JSON.stringify(places.map((p) => ({ ...p, x: dm(p.x - frame.E0), y: dm(p.y - frame.N0), h: dm(p.h) }))));
+}
+
 // edge of the model: the boundary every 4 m, with the ground class just inside (for the top of the plinth)
 const edge = boundaryUtm.flatMap((poly) => poly.map((flat) => {
   const pts = [], cl = [];
