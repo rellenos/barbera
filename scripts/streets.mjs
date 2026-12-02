@@ -1,55 +1,31 @@
-// Streets "from the catalogue": carriageways and pavements of standard widths along the road axes of the AMB
-// 1:1000 map, instead of the measured shapes. Simple and regular, like a city model:
-//   - axes (MTM E_EIX_*) are joined where a street simply continues; junctions are where a street ends on another one or two axes cross
-//   - each street gets a width from its OSM type and lanes (3-3.5 m per lane) and, in town, pavements of 1.5-3 m;
-//     only narrowed when it would not fit between the facades (distance to blocks and buildings)
-//   - the carriageway and the pavements are ribbons of constant width; ribbons of different streets are joined
-//     with a smooth union, which rounds the corners of the junctions
-//   - markings: zebra crossings at the mouths of town junctions with a stop line before them, centre lines and
-//     lane lines, edge lines on country roads
-// Output: a road field (Uint8, 0.5 contour = edge of the asphalt, 1 m ramp), the surface raster updated in place
-// (pavements, and old road cells that are no longer road), crossing quads and paint segments (UTM).
+// Streets "from the catalogue" along the OpenStreetMap road network: carriageways and pavements of standard
+// widths, not the measured shapes. OSM has the network as a graph (ways meeting at shared nodes), roundabouts
+// as rings, and the crossings, traffic lights and stop signs as tagged nodes, so junctions, zebra crossings and
+// stop lines go exactly where they are:
+//   - width of each way from its type, lanes or width tag (3-3.6 m per lane, a parking lane in town streets) and,
+//     in town, pavements of 1.5-3 m; narrowed only when it would not fit between the facades
+//   - round roundabouts become true circles (fitted to the ring), with a lawn island; the ways that reach them
+//     end exactly on the circle
+//   - the carriageway and the pavements are ribbons of constant width joined with a smooth union, which rounds
+//     the corners of the junctions
+//   - markings: zebra crossings at the OSM crossing nodes, stop lines before traffic lights and at stop / give
+//     way signs, centre and lane lines (broken at crossroads), edge lines on country roads
+// Output: a road field (Uint8, 0.5 contour = edge of the asphalt, 1 m ramp), the surface raster updated in place,
+// crossing quads and paint segments (UTM), traffic light poles [x, y, heading] and the street lines.
 import { SURFACE } from './ground.mjs';
 
 const STD = { // [lane width, pavement width in town]
   motorway: [3.6, 0], trunk: [3.5, 0], primary: [3.4, 3], secondary: [3.3, 3], tertiary: [3.2, 2.5],
-  unclassified: [3.0, 2], residential: [3.0, 2], living_street: [2.6, 1.5], service: [3.0, 1.2], default: [3.0, 2],
+  unclassified: [3.0, 2], residential: [3.0, 2], living_street: [2.8, 1.5], service: [3.0, 1.2], default: [3.0, 2],
 };
+const PARKING = new Set(['tertiary', 'unclassified', 'residential', 'living_street']); // a lane of parked cars in town
 const K_ROAD = 3, K_PAVE = 1.5; // m, smooth union (corner rounding)
-const DASH = 3, GAP = 4.5, CROSS_W = 3.5;
+const DASH = 3, GAP = 4.5, CROSS_W = 4;
 
 const smin = (a, b, k) => { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - h * h * k * 0.25; };
-const key = (p) => Math.round(p[0] * 2) + ',' + Math.round(p[1] * 2);
-
-// join axes that simply continue (a node with exactly two ends of the same kind)
-function mergeAxes(axes) {
-  let lines = axes.map((a) => ({ ...a, line: a.line.slice() }));
-  for (let pass = 0; pass < 20; pass++) {
-    const ends = new Map();
-    lines.forEach((l, i) => {
-      for (const [p, end] of [[l.line[0], 0], [l.line.at(-1), 1]]) (ends.get(key(p)) || ends.set(key(p), []).get(key(p))).push({ i, end });
-    });
-    let merged = 0;
-    const used = new Set();
-    for (const list of ends.values()) {
-      if (list.length !== 2) continue;
-      const [a, b] = list;
-      if (a.i === b.i || used.has(a.i) || used.has(b.i) || lines[a.i].kind !== lines[b.i].kind) continue;
-      const la = a.end === 1 ? lines[a.i].line : lines[a.i].line.slice().reverse(); // ends at the node
-      const lb = b.end === 0 ? lines[b.i].line : lines[b.i].line.slice().reverse(); // starts at the node
-      lines[a.i] = { ...lines[a.i], line: la.concat(lb.slice(1)) };
-      lines[b.i] = null;
-      used.add(a.i); used.add(b.i);
-      merged++;
-    }
-    lines = lines.filter(Boolean);
-    if (!merged) break;
-  }
-  return lines;
-}
 
 // Roundabouts: the OSM ways tagged junction=roundabout, joined into rings, with a circle fitted to them
-// (algebraic least squares). Only rings that really are round (residual under 12 % of the radius) are kept.
+// (algebraic least squares). Only rings that are round enough (residual under 18 % of the radius) are kept.
 export function findRoundabouts(ways) {
   const rb = ways.filter((w) => w.tags.junction === 'roundabout' || w.tags.junction === 'circular');
   const k = (p) => Math.round(p[0] * 2) + ',' + Math.round(p[1] * 2);
@@ -63,7 +39,6 @@ export function findRoundabouts(ways) {
   for (const ws of groups.values()) {
     const pts = ws.flatMap((w) => w.line);
     if (pts.length < 6) continue;
-    // fit x^2 + y^2 + D x + E y + F = 0 around the mean (normal equations, 3x3, Cramer)
     const mx = pts.reduce((a, p) => a + p[0], 0) / pts.length, my = pts.reduce((a, p) => a + p[1], 0) / pts.length;
     let Sxx = 0, Sxy = 0, Syy = 0, Sx = 0, Sy = 0, Sz = 0, Szx = 0, Szy = 0;
     for (const [px, py] of pts) {
@@ -79,12 +54,11 @@ export function findRoundabouts(ways) {
     const D = det(col(0)) / d0, E = det(col(1)) / d0, Fc = det(col(2)) / d0;
     const cx = -D / 2, cy = -E / 2, r = Math.sqrt(Math.max(0, cx * cx + cy * cy - Fc));
     const rms = Math.sqrt(pts.reduce((a, [px, py]) => a + (Math.hypot(px - mx - cx, py - my - cy) - r) ** 2, 0) / n);
-    // the ring must go most of the way round
     const angles = pts.map(([px, py]) => Math.atan2(py - my - cy, px - mx - cx)).sort((a, b) => a - b);
     let gap = angles[0] + 2 * Math.PI - angles.at(-1);
     for (let i = 1; i < angles.length; i++) gap = Math.max(gap, angles[i] - angles[i - 1]);
-    if (r < 6 || r > 60 || rms > 0.12 * r || gap > Math.PI / 2) continue;
-    out.push({ c: [cx + mx, cy + my], r, tags: ws[0].tags });
+    if (r < 5 || r > 60 || rms > 0.18 * r || gap > (2 * Math.PI) / 3) continue;
+    out.push({ c: [cx + mx, cy + my], r, tags: ws[0].tags, ways: ws });
   }
   return out;
 }
@@ -97,157 +71,95 @@ function along(line, cum, s) {
   const tx = (b[0] - a[0]) / L, ty = (b[1] - a[1]) / L;
   return { p: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], tx, ty, nx: -ty, ny: tx };
 }
+const cumul = (line) => { const c = [0]; for (let i = 1; i < line.length; i++) c.push(c[i - 1] + Math.hypot(line[i][0] - line[i - 1][0], line[i][1] - line[i - 1][1])); return c; };
 
-export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log, extra = {}) {
-  const roundabouts = extra.roundabouts || [], footWays = extra.footWays || [];
+/**
+ * @param ways OSM car ways { id, tags, nodes: [node ids], line: [[x, y]] } (UTM), bridges and tunnels left out
+ * @param furniture Map node id -> tags (crossings, traffic signals, stop and give way signs)
+ */
+export function buildStreets(grid, surface, nearBlock, ways, furniture, log) {
   const { w, h, res, minE, maxN } = grid;
   const cellOf = (x, y) => { const c = Math.floor((x - minE) / res), r = Math.floor((maxN - y) / res); return c < 0 || r < 0 || c >= w || r >= h ? -1 : r * w + c; };
   const nearM = (x, y) => { const i = cellOf(x, y); return i < 0 ? 0 : nearBlock[i] * res / 2; }; // metres to blocks/buildings
 
-  // ---- OSM tags by proximity ----
-  const CELL = 50, index = new Map();
-  for (const way of [...osmWays, ...footWays.map((f) => ({ ...f, foot: true }))]) for (let i = 1; i < way.line.length; i++) {
-    const a = way.line[i - 1], b = way.line[i], seg = { a, b, t: way.tags, foot: !!way.foot };
-    for (const p of [a, b, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]]) {
-      const k = Math.floor(p[0] / CELL) + ',' + Math.floor(p[1] / CELL);
-      (index.get(k) || index.set(k, new Set()).get(k)).add(seg);
-    }
-  }
-  const tagsNear = (p, ux, uy, foot = false, maxD = 10) => {
-    let best = null, bd = maxD;
-    const cx = Math.floor(p[0] / CELL), cy = Math.floor(p[1] / CELL);
-    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (const s of index.get(cx + dx + ',' + (cy + dy)) || []) {
-      const vx = s.b[0] - s.a[0], vy = s.b[1] - s.a[1], L = Math.hypot(vx, vy) || 1;
-      if (s.foot !== foot || Math.abs((vx * ux + vy * uy) / L) < 0.85) continue;
-      const t = Math.max(0, Math.min(1, ((p[0] - s.a[0]) * vx + (p[1] - s.a[1]) * vy) / (L * L)));
-      const d = Math.hypot(p[0] - s.a[0] - vx * t, p[1] - s.a[1] - vy * t);
-      if (d < bd) { bd = d; best = s.t; }
-    }
-    return best;
-  };
+  // ---- arms at each node (how many way ends and way passages meet there), from all the ways ----
+  const arms = new Map();
+  for (const wy of ways) wy.nodes.forEach((id, i) => arms.set(id, (arms.get(id) || 0) + (i > 0) + (i < wy.nodes.length - 1)));
 
-  // ---- streets with their widths ----
-  // roundabouts: the MTM arcs go, the streets that reach the ring are trimmed to it and a true circle is added
-  const onRing = (p) => roundabouts.some((q) => Math.hypot(p[0] - q.c[0], p[1] - q.c[1]) < q.r + 4);
-  const axes = [];
-  for (const a of axesIn) {
-    const flags = a.line.map(onRing);
-    if (flags.filter(Boolean).length >= a.line.length * 0.6) continue; // an arc of the ring (or inside it)
-    let line = a.line.slice(), f = flags.slice();
-    // trim the end runs that lie on or inside a ring, and end the street exactly on the circle
-    for (const end of [0, 1]) {
-      if (end) { line.reverse(); f.reverse(); }
-      if (f[0]) {
-        const q = roundabouts.find((q) => Math.hypot(line[0][0] - q.c[0], line[0][1] - q.c[1]) < q.r + 4);
-        let i = 0;
-        while (i < line.length - 1 && f[i]) i++;
-        line = line.slice(i); f = f.slice(i);
-        const p = line[0], d = Math.hypot(p[0] - q.c[0], p[1] - q.c[1]) || 1;
-        line.unshift([q.c[0] + ((p[0] - q.c[0]) * q.r) / d, q.c[1] + ((p[1] - q.c[1]) * q.r) / d]);
-        f.unshift(false);
+  // ---- roundabouts: round rings become circles; the ways that reach them end on the circle ----
+  const roundabouts = findRoundabouts(ways);
+  const ringWays = new Set(), ringOf = new Map(); // node id -> roundabout
+  for (const q of roundabouts) for (const wy of q.ways) { ringWays.add(wy); for (const id of wy.nodes) ringOf.set(id, q); }
+  const lines = [];
+  for (const wy of ways) {
+    if (ringWays.has(wy) || wy.line.length < 2) continue;
+    let line = wy.line.map((p) => p.slice());
+    // other roundabouts and loops (oval ones): rounded off (Chaikin, the end nodes stay where they are)
+    if (wy.tags.junction === 'roundabout' || wy.tags.junction === 'circular') for (let pass = 0; pass < 3 && line.length > 2; pass++) {
+      const o = [line[0]];
+      for (let i = 1; i < line.length; i++) {
+        const a = line[i - 1], b = line[i];
+        if (i > 1) o.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25]);
+        if (i < line.length - 1) o.push([a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]);
       }
-      if (end) { line.reverse(); f.reverse(); }
+      o.push(line.at(-1));
+      line = o;
     }
-    if (line.length >= 2) axes.push({ ...a, line });
+    for (const i of [0, line.length - 1]) {
+      const q = ringOf.get(wy.nodes[i]);
+      if (!q) continue;
+      const p = line[i], d = Math.hypot(p[0] - q.c[0], p[1] - q.c[1]) || 1;
+      line[i] = [q.c[0] + ((p[0] - q.c[0]) * q.r) / d, q.c[1] + ((p[1] - q.c[1]) * q.r) / d];
+    }
+    lines.push({ line, tags: wy.tags, nodes: wy.nodes, orig: wy.line });
   }
-  const lines = mergeAxes(axes).filter((l) => l.line.length >= 2);
   for (const q of roundabouts) {
     const n = Math.max(24, Math.round(q.r * 3)), line = [];
     for (let i = 0; i <= n; i++) { const t = (i / n) * 2 * Math.PI; line.push([q.c[0] + q.r * Math.cos(t), q.c[1] + q.r * Math.sin(t)]); }
-    lines.push({ line, kind: 'urban', ring: q });
+    lines.push({ line, tags: q.tags, nodes: [], ring: q });
   }
+
+  // ---- streets with their widths ----
   const streets = [];
   for (const l of lines) {
-    const cum = [0];
-    for (let i = 1; i < l.line.length; i++) cum.push(cum[i - 1] + Math.hypot(l.line[i][0] - l.line[i - 1][0], l.line[i][1] - l.line[i - 1][1]));
-    const len = cum.at(-1);
-    if (len < 3) continue;
+    const cum = cumul(l.line), len = cum.at(-1);
+    if (len < 1) continue;
+    const t = l.tags;
+    const hw = (t.highway || 'residential').replace(/_link$/, '');
+    const std = STD[hw] || STD.default;
+    const oneway = !!l.ring || t.oneway === 'yes' || t.oneway === '-1' || t.junction === 'roundabout' || hw === 'motorway' || /_link$/.test(t.highway || '');
+    let lanes = parseInt(t.lanes, 10);
+    if (!(lanes > 0)) lanes = l.ring ? (l.ring.r >= 16 ? 2 : 1) : oneway ? (hw === 'motorway' || hw === 'trunk' ? 2 : 1) : hw === 'service' ? 1 : 2;
     const samples = [];
     for (let s = 0; s <= len; s += 4) samples.push(along(l.line, cum, s));
-    const mid = samples[samples.length >> 1];
-    let tags = l.ring ? l.ring.tags : tagsNear(mid.p, mid.tx, mid.ty);
-    // a paved axis with no road in OSM but a footway or cycleway along it: a park path, drawn by paintPaths
-    if (!tags && !l.ring && l.kind === 'urban' && tagsNear(mid.p, mid.tx, mid.ty, true, 6)) continue;
-    tags = tags || {};
-    const hw = (tags.highway || '').replace(/_link$/, '') || (l.kind === 'motorway' ? 'motorway' : l.kind === 'road' ? 'secondary' : 'residential');
-    const std = STD[hw] || STD.default;
-    const oneway = tags.oneway === 'yes' || tags.oneway === '-1' || tags.junction === 'roundabout' || hw === 'motorway';
-    let lanes = parseInt(tags.lanes, 10);
-    if (!(lanes > 0)) lanes = oneway ? (hw === 'motorway' || hw === 'trunk' ? 2 : 1) : 2;
-    let half = Math.max(1.75, (lanes * std[0] + (hw === 'motorway' || hw === 'trunk' ? 2.5 : 0)) / 2);
-    if (l.ring) { lanes = parseInt(tags.lanes, 10) > 0 ? parseInt(tags.lanes, 10) : l.ring.r >= 16 ? 2 : 1; half = lanes === 1 ? 2.9 : lanes * 1.75 + 0.3; }
-    // in town: near blocks or buildings
     const nears = samples.map((q) => nearM(q.p[0], q.p[1])).sort((a, b) => a - b);
     const near = nears[nears.length >> 1];
     const town = near < 25;
-    let side = town ? std[1] : 0;
-    if (town) {
+    const tw = parseFloat(t.width);
+    const parking = town && PARKING.has(hw) && !l.ring;
+    let carriage = tw >= 3 && tw <= 30 ? tw : lanes * std[0] + (hw === 'motorway' || hw === 'trunk' ? 2.5 : 0) + (parking ? 2.2 : 0);
+    if (l.ring) carriage = lanes === 1 ? 5.8 : lanes * 3.5 + 0.6;
+    let half = Math.max(1.75, carriage / 2);
+    let side = town && hw !== 'service' ? std[1] : 0;
+    if (town && !l.ring) {
       const avail = near - 0.2; // keep clear of the facades
       if (half + side > avail) {
         half = Math.max(1.75, Math.min(half, avail - 1.0));
-        side = Math.max(0.8, avail - half);
+        side = Math.max(side ? 0.8 : 0, avail - half);
       }
     }
-    streets.push({ line: l.line, cum, len, hw, lanes, oneway: oneway || !!l.ring, half, side, town, kind: l.kind, ring: l.ring });
+    // station of each OSM node along the (possibly smoothed) line
+    const co = l.orig ? cumul(l.orig) : [], f = co.length ? len / (co.at(-1) || 1) : 1;
+    const endRings = l.ring ? [] : [ringOf.get(l.nodes[0]), ringOf.get(l.nodes.at(-1))].filter(Boolean);
+    streets.push({ endRings, nodeS: co.map((v) => v * f), line: l.line, cum, len, hw, lanes, oneway, reverse: t.oneway === '-1', half, side, town, parking, nodes: l.nodes, ring: l.ring, motorway: hw === 'motorway' || hw === 'trunk' });
   }
-
-  // ---- junctions, from the geometry (the axes do not always share a node) ----
-  // distance from p to a street's axis, and the station (arclength) of the closest point
-  const project = (st, p) => {
-    let bd = Infinity, bs = 0;
-    for (let i = 1; i < st.line.length; i++) {
-      const a = st.line[i - 1], b = st.line[i], vx = b[0] - a[0], vy = b[1] - a[1], L2 = vx * vx + vy * vy || 1e-9;
-      const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / L2));
-      const d = Math.hypot(p[0] - a[0] - vx * t, p[1] - a[1] - vy * t);
-      if (d < bd) { bd = d; bs = st.cum[i - 1] + t * Math.sqrt(L2); }
-    }
-    return { d: bd, s: bs };
-  };
-  for (const st of streets) {
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const [x, y] of st.line) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
-    st.box = [x0 - 15, y0 - 15, x1 + 15, y1 + 15];
-    st.ends = [{ clear: 0, junction: false }, { clear: 0, junction: false }];
-    st.inner = []; // junctions along the street: { s, clear, cross } (cross: another street goes through)
-  }
-  const inBox = (b, p) => p[0] >= b[0] && p[0] <= b[2] && p[1] >= b[1] && p[1] <= b[3];
-  const reachOf = (o) => o.half + 3;
-  streets.forEach((st, si) => {
-    if (st.ring) return; // a ring has no ends
-    [0, 1].forEach((end) => {
-      const p = end ? st.line.at(-1) : st.line[0];
-      const touch = [];
-      streets.forEach((o, oi) => {
-        if (oi === si || !inBox(o.box, p)) return;
-        const q = project(o, p);
-        if (q.d <= reachOf(o)) touch.push({ o, s: q.s, atEnd: !o.ring && (q.s < 2 || q.s > o.len - 2) });
-      });
-      // a single street touching end to end is the same street going on (or a bend), not a junction
-      if (!touch.length || (touch.length === 1 && touch[0].atEnd)) return;
-      st.ends[end] = { junction: true, clear: Math.max(...touch.map((t) => t.o.half + t.o.side)) + 1.0 };
-      for (const t of touch) if (!t.atEnd) t.o.inner.push({ s: t.s, clear: st.half + st.side + 1.0, cross: false });
-    });
+  // streets meeting at each node (a ring counts at all the nodes of its ways)
+  const atNode = new Map();
+  const addAt = (id, i) => (atNode.get(id) || atNode.set(id, []).get(id)).push(i);
+  streets.forEach((st, i) => {
+    st.nodes.forEach((id) => addAt(id, i));
+    if (st.ring) for (const wy of st.ring.ways) for (const id of wy.nodes) addAt(id, i);
   });
-  // axes that cross each other without a node
-  const segX = (a, b, c, d) => {
-    const r = [b[0] - a[0], b[1] - a[1]], q = [d[0] - c[0], d[1] - c[1]], den = r[0] * q[1] - r[1] * q[0];
-    if (Math.abs(den) < 1e-9) return null;
-    const t = ((c[0] - a[0]) * q[1] - (c[1] - a[1]) * q[0]) / den, u = ((c[0] - a[0]) * r[1] - (c[1] - a[1]) * r[0]) / den;
-    return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? [t, u] : null;
-  };
-  for (let i = 0; i < streets.length; i++) for (let j = i + 1; j < streets.length; j++) {
-    const A = streets[i], B = streets[j];
-    if (A.box[0] > B.box[2] || B.box[0] > A.box[2] || A.box[1] > B.box[3] || B.box[1] > A.box[3]) continue;
-    if ((A.kind === 'motorway') !== (B.kind === 'motorway')) continue; // bridges over the motorway
-    for (let a = 1; a < A.line.length; a++) for (let b = 1; b < B.line.length; b++) {
-      const x = segX(A.line[a - 1], A.line[a], B.line[b - 1], B.line[b]);
-      if (!x) continue;
-      const sa = A.cum[a - 1] + x[0] * (A.cum[a] - A.cum[a - 1]), sb = B.cum[b - 1] + x[1] * (B.cum[b] - B.cum[b - 1]);
-      if (sa < 3 || sa > A.len - 3 || sb < 3 || sb > B.len - 3) continue; // at an end: seen above
-      A.inner.push({ s: sa, clear: B.half + B.side + 1.0, cross: true });
-      B.inner.push({ s: sb, clear: A.half + A.side + 1.0, cross: true });
-    }
-  }
 
   // ---- signed distance fields (cm), smooth union between streets ----
   const NONE = 32767;
@@ -269,6 +181,8 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log, ext
           const t = Math.max(0, Math.min(1, ((x - a[0]) * vx + (y - a[1]) * vy) / L2));
           const d = Math.hypot(x - a[0] - vx * t, y - a[1] - vy * t);
           if (d > reachM) continue;
+          // a street that reaches a roundabout stops at its circle: nothing of it inside the ring
+          if (st.endRings.length && st.endRings.some((q) => (x - q.c[0]) ** 2 + (y - q.c[1]) ** 2 < q.r * q.r)) continue;
           const idx = r * w + c;
           if (tmp[idx] === Infinity) touched.push(idx);
           if (d < tmp[idx]) tmp[idx] = d;
@@ -297,11 +211,10 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log, ext
     if (surface[i] === SURFACE.road) surface[i] = town ? SURFACE.pavement : SURFACE.ground; // the measured road that is not a street any more
     if (p <= 0 && town && surface[i] !== SURFACE.yard && surface[i] !== SURFACE.water && surface[i] !== SURFACE.pitch) surface[i] = SURFACE.pavement;
   }
-
-  // the island in the middle of a roundabout is a lawn
+  // the island in the middle of a roundabout is a lawn, all of it (not a lawn of the map with paving around)
   for (const st of streets) {
     if (!st.ring) continue;
-    const { c, r } = st.ring, ri = r - st.half - 0.4;
+    const { c, r } = st.ring, ri = r - st.half + 0.6; // up to under the edge of the asphalt (the road wins there)
     if (ri < 2) continue;
     const c0 = Math.max(0, Math.floor((c[0] - ri - minE) / res)), c1 = Math.min(w - 1, Math.ceil((c[0] + ri - minE) / res));
     const r0 = Math.max(0, Math.floor((maxN - c[1] - ri) / res)), r1 = Math.min(h - 1, Math.ceil((maxN - c[1] + ri) / res));
@@ -313,55 +226,95 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log, ext
   }
 
   // ---- markings ----
-  const crossings = [], paint = [];
+  const crossings = [], paint = [], poles = [];
   const seg = (a, b) => paint.push([a, b]);
-  for (let si = 0; si < streets.length; si++) {
-    const st = streets[si];
-    const canCross = st.town && st.kind === 'urban' && st.side > 0 && !st.ring;
-    const edgeIn = st.half - 0.15; // crossing bars stop just inside the kerbs
-    const L = (q, o) => [q.p[0] + q.nx * o, q.p[1] + q.ny * o];
-    const gaps = []; // stretches without lines: [from, to]
-    // a crossing between stations sa and sa + CROSS_W, with a stop line on the side away from the junction
-    // (dir = +1: the junction is ahead along the line; -1: behind)
-    const crossing = (sa, dir) => {
-      const A = along(st.line, st.cum, sa), Bq = along(st.line, st.cum, sa + CROSS_W);
-      crossings.push([L(A, edgeIn), L(A, -edgeIn), L(Bq, -edgeIn), L(Bq, edgeIn)]);
-      // stop line across the lanes that drive towards the junction (traffic on the right)
-      const sStop = dir > 0 ? sa - 0.6 : sa + CROSS_W + 0.6;
-      const from = st.oneway ? -st.half + 0.2 : 0, to = st.half - 0.2, rightOff = -dir;
-      for (const dd of [-0.15, 0, 0.15]) {
-        const qq = along(st.line, st.cum, sStop + dd);
-        if (st.oneway) seg(L(qq, from), L(qq, to));
-        else seg(qq.p, L(qq, to * rightOff));
+  let nZebra = 0, nStop = 0;
+  const MARKED = (t) => !!t && (t.highway === 'crossing' || !!t.crossing) && !/^(unmarked|no|informal)$/.test(t.crossing || '') && t['crossing:markings'] !== 'no';
+  const SIGNALS = (t) => !!t && (t.highway === 'traffic_signals' || t.crossing === 'traffic_signals' || t['crossing:signals'] === 'yes');
+  for (const st of streets) {
+    if (st.ring) {
+      // ring: lane lines only
+      for (let k = 1; k < st.lanes; k++) {
+        const off = -st.half + (k * 2 * st.half) / st.lanes;
+        for (let s = 0; s < st.len; s += DASH + GAP) for (let u = s; u < Math.min(st.len, s + DASH); u += 0.5) {
+          const qa = along(st.line, st.cum, u), qb = along(st.line, st.cum, Math.min(st.len, u + 0.5));
+          seg([qa.p[0] + qa.nx * off, qa.p[1] + qa.ny * off], [qb.p[0] + qb.nx * off, qb.p[1] + qb.ny * off]);
+        }
       }
-    };
-    const room = CROSS_W + 1.2;
-    if (!st.ring) [0, 1].forEach((end) => {
-      const e = st.ends[end];
-      const cross = e.junction && canCross && st.len > e.clear + CROSS_W + 6;
-      const g = e.clear + (cross ? room : 1.5);
-      if (end) { gaps.push([st.len - g, st.len]); if (cross) crossing(st.len - e.clear - CROSS_W, 1); }
-      else { gaps.push([0, g]); if (cross) crossing(e.clear, -1); }
-    });
-    let lastX = -Infinity;
-    for (const j of st.inner.sort((p, q) => p.s - q.s)) {
-      if (!j.cross || j.s - lastX < 3) continue; // a side street on one side: the lines go on past its mouth
-      lastX = j.s;
-      const cross = canCross && j.s - j.clear - room > 2 && j.s + j.clear + room < st.len - 2;
-      const g = j.clear + (cross ? room : 1.5);
-      gaps.push([j.s - g, j.s + g]);
-      if (cross) { crossing(j.s - j.clear - CROSS_W, 1); crossing(j.s + j.clear, -1); }
+      continue;
     }
-    // the stretches with lines
+    const L = (q, o) => [q.p[0] + q.nx * o, q.p[1] + q.ny * o];
+    const edgeIn = st.half - 0.15;
+    const gaps = [];
+    // junctions: lines stop short of the other streets at an end, and at crossroads (a T keeps the through lines)
+    const clearAt = (id) => Math.max(0, ...(atNode.get(id) || []).filter((j) => streets[j] !== st).map((j) => streets[j].half + streets[j].side)) + 0.8;
+    st.nodes.forEach((id, i) => {
+      const a = arms.get(id) || 0, isEnd = i === 0 || i === st.nodes.length - 1;
+      if (a < 3 && !ringOf.has(id)) return;
+      const cl = clearAt(id), s = st.nodeS[i];
+      if (isEnd) gaps.push(i === 0 ? [0, cl] : [st.len - cl, st.len]);
+      else if (a >= 4) gaps.push([s - cl, s + cl]);
+    });
+    // stop line across the lanes that drive in direction dir (+1 = along the line) just before station s
+    const stopLine = (s, dir, dashed = false) => {
+      const sStop = s - dir * 0.6;
+      if (sStop < 0.3 || sStop > st.len - 0.3) return;
+      const a = st.oneway ? -st.half + 0.2 : 0, b = st.oneway ? st.half - 0.2 : -dir * (st.half - 0.2); // right of the centre line
+      const lo = Math.min(a, b), hi = Math.max(a, b);
+      for (const dd of dashed ? [0] : [-0.15, 0, 0.15]) {
+        const qq = along(st.line, st.cum, sStop - dir * dd);
+        if (dashed) for (let o = lo; o < hi; o += 1.0) seg(L(qq, o), L(qq, Math.min(hi, o + 0.5)));
+        else seg(L(qq, lo), L(qq, hi));
+      }
+      nStop++;
+    };
+    const dirsOf = (t) => {
+      if (st.oneway) return [st.reverse ? -1 : 1];
+      const d = t['traffic_signals:direction'] || t.direction || '';
+      return d === 'forward' ? [1] : d === 'backward' ? [-1] : [1, -1];
+    };
+    const pole = (s, dir) => {
+      const q = along(st.line, st.cum, Math.max(0, Math.min(st.len, s - dir * 1.0)));
+      const off = -dir * (st.half + 0.7); // on the pavement, right of the direction of travel
+      poles.push([q.p[0] + q.nx * off, q.p[1] + q.ny * off, Math.atan2(-q.ty * dir, -q.tx * dir)]); // facing the traffic
+    };
+    const marked = st.nodes.map((id) => MARKED(furniture.get(id)));
+    st.nodes.forEach((id, i) => {
+      const t = furniture.get(id);
+      if (!t) return;
+      const s = st.nodeS[i];
+      if (marked[i]) {
+        const sa = Math.max(0, s - CROSS_W / 2), sb = Math.min(st.len, s + CROSS_W / 2);
+        if (sb - sa > 2) {
+          const A = along(st.line, st.cum, sa), Bq = along(st.line, st.cum, sb);
+          crossings.push([L(A, edgeIn), L(A, -edgeIn), L(Bq, -edgeIn), L(Bq, edgeIn)]);
+          gaps.push([sa - 1, sb + 1]);
+          nZebra++;
+        }
+        if (SIGNALS(t)) for (const d of dirsOf(t)) { const sx = d > 0 ? sa : sb; stopLine(sx, d); pole(sx, d); }
+      } else if (SIGNALS(t)) {
+        // traffic lights before a junction: the stop line goes before a crossing within 8 m, if there is one
+        for (const d of dirsOf(t)) {
+          let sStop = s, best = 8;
+          st.nodes.forEach((_, j) => { const dd = Math.abs(st.nodeS[j] - s); if (marked[j] && dd < best) { best = dd; sStop = st.nodeS[j] - (d * CROSS_W) / 2; } });
+          stopLine(sStop, d);
+          pole(sStop, d);
+        }
+      } else if (t.highway === 'stop' || t.highway === 'give_way') {
+        // the sign guards the junction ahead: travel towards the nearer end
+        const d = st.oneway ? (st.reverse ? -1 : 1) : t.direction === 'backward' ? -1 : t.direction === 'forward' ? 1 : s > st.len / 2 ? 1 : -1;
+        stopLine(s, d, t.highway === 'give_way');
+      }
+    });
+    // lines along the street, outside the gaps
     gaps.sort((a, b) => a[0] - b[0]);
     const spans = [];
-    let cur = 0;
+    let cur = 1.5;
     for (const [a, b] of gaps) { if (a > cur) spans.push([cur, a]); cur = Math.max(cur, b); }
-    if (cur < st.len) spans.push([cur, st.len]);
-    // lines along the street: [offset (m from the axis, + = left), dashed]
+    if (cur < st.len - 1.5) spans.push([cur, st.len - 1.5]);
     const lns = [];
-    const width = 2 * st.half;
-    if (st.oneway) { for (let k = 1; k < st.lanes; k++) lns.push([-st.half + (k * width) / st.lanes, true]); }
+    const width = 2 * st.half - (st.parking ? 2.2 : 0); // the moving lanes, without the parking lane
+    if (st.oneway) { for (let k = 1; k < st.lanes; k++) lns.push([-width / 2 + (k * width) / st.lanes, true]); }
     else if (width >= 5.5) {
       lns.push([0, st.lanes < 4]);
       const per = Math.floor(st.lanes / 2);
@@ -369,12 +322,10 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log, ext
     }
     if (!st.town && st.half >= 2.5) { lns.push([st.half - 0.3, false]); lns.push([-st.half + 0.3, false]); }
     for (const [s0, s1] of spans) for (const [off, dashed] of lns) {
-      if (s1 - s0 < 4) continue;
-      const period = DASH + GAP;
-      for (let s = s0; s < s1; s += dashed ? period : 1.0) {
+      if (s1 - s0 < 3) continue;
+      for (let s = s0; s < s1; s += dashed ? DASH + GAP : 1.0) {
         const e = Math.min(s1, s + (dashed ? DASH : 1.0));
         if (e - s < 0.3) continue;
-        // follow curves: short pieces of 0.5 m
         for (let u = s; u < e; u += 0.5) {
           const qa = along(st.line, st.cum, u), qb = along(st.line, st.cum, Math.min(e, u + 0.5));
           seg([qa.p[0] + qa.nx * off, qa.p[1] + qa.ny * off], [qb.p[0] + qb.nx * off, qb.p[1] + qb.ny * off]);
@@ -382,6 +333,6 @@ export function buildStreets(grid, surface, nearBlock, axesIn, osmWays, log, ext
       }
     }
   }
-  log(`  ${roundabouts.length} roundabouts; ${streets.length} streets (${streets.filter((s) => s.town).length} in town), ${(nRoad * res * res / 1e4).toFixed(1)} ha of carriageway, ${crossings.length} crossings, ${paint.length} paint pieces`);
-  return { road, crossings, paint };
+  log(`  ${roundabouts.length} roundabouts; ${streets.length} streets (${streets.filter((s) => s.town).length} in town), ${(nRoad * res * res / 1e4).toFixed(1)} ha of carriageway, ${nZebra} zebra crossings, ${nStop} stop lines, ${poles.length} traffic light poles, ${paint.length} paint pieces`);
+  return { road, crossings, paint, poles, roundabouts, lines: streets.map((s) => ({ line: s.line, motorway: s.motorway })) };
 }

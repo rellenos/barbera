@@ -402,6 +402,29 @@ for (const url of (REFRESH || !osm) && !process.argv.includes('--no-osm') ? OVER
   } catch (e) { log('   failed:', e.message); }
 }
 if (!osm) { log('  WARNING: all Overpass servers failed and there is no cache; streets will be missing'); osm = { elements: [] }; }
+// street furniture nodes: pedestrian crossings, traffic lights, stop and give way signs (a separate, small query)
+const NODES_QUERY = `[out:json][timeout:90][bbox:${south},${west},${north},${east}];
+(
+  node["highway"~"^(traffic_signals|crossing|stop|give_way)$"];
+  node["crossing"];
+  node["railway"="crossing"];
+);
+out;`;
+const nodesFile = path.join(RAW, 'osm-nodes.json');
+let osmNodes = null;
+if (!REFRESH && fs.existsSync(nodesFile)) osmNodes = JSON.parse(fs.readFileSync(nodesFile, 'utf8'));
+for (const url of (REFRESH || !osmNodes) && !process.argv.includes('--no-osm') ? OVERPASS : []) {
+  try {
+    log('  nodes:', url);
+    const res = await fetch(url, { method: 'POST', headers: { 'User-Agent': UA, 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(NODES_QUERY), signal: AbortSignal.timeout(120000) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    osmNodes = await res.json();
+    fs.writeFileSync(nodesFile, JSON.stringify(osmNodes));
+    break;
+  } catch (e) { log('   failed:', e.message); }
+}
+osmNodes = osmNodes || { elements: [] };
+log(`  ${osmNodes.elements.length} crossing / signal nodes`);
 const classify = (t) => {
   if (t.highway) {
     if (/^(motorway|trunk)(_link)?$/.test(t.highway)) return 'hw1';
@@ -475,25 +498,25 @@ const lowVeg = (x, y) => {
 };
 const roadLines = mtm.roads;
 const wayLine = (e) => e.geometry.map((p) => toUtm(p.lon, p.lat));
-const osmRoads = osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$/.test(e.tags.highway))
-  .map((e) => ({ tags: e.tags, line: wayLine(e) }));
+// the street network: OSM car ways (parking aisles and driveways left out); those on bridges or in tunnels are
+// not drawn on the ground (bridges are 3D decks, see below)
+const carWays = osm.elements.filter((e) => e.type === 'way' && e.geometry && e.nodes && e.tags && e.tags.area !== 'yes'
+  && /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$/.test(e.tags.highway)
+  && !/^(parking_aisle|driveway|drive-through)$/.test(e.tags.service || ''))
+  .map((e) => ({ id: e.id, tags: e.tags, nodes: e.nodes, line: wayLine(e) }));
+const groundWays = carWays.filter((w) => !(w.tags.bridge && w.tags.bridge !== 'no') && !(w.tags.tunnel && w.tags.tunnel !== 'no') && w.tags.covered !== 'yes');
+const furniture = new Map(osmNodes.elements.filter((n) => n.tags).map((n) => [n.id, n.tags]));
 const osmFoot = osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && /^(footway|path|cycleway|pedestrian|track|bridleway|steps)$/.test(e.tags.highway) && e.tags.area !== 'yes')
   .map((e) => ({ tags: e.tags, line: wayLine(e) }));
-const roundabouts = findRoundabouts(osmRoads);
-const streetAxes = [
-  ...mtmLines(roadLines, /^E_EIX_VIA_URBANA_PAVIMENTADA$/).map((line) => ({ line, kind: 'urban' })),
-  ...mtmLines(roadLines, /^E_EIX_CARRETERA$/).map((line) => ({ line, kind: 'road' })),
-  ...mtmLines(roadLines, /^E_EIX_AUTOPISTA_AUTOVIA$/).map((line) => ({ line, kind: 'motorway' })),
-];
+const roundabouts = findRoundabouts(groundWays);
 // the edge of the model: the boundary, pushed out over the buildings and streets it would cut
 {
-  const ext = extendBoundary(boundaryUtm, frame, partRings, streetAxes.filter((a) => a.kind !== 'motorway').map((a) => a.line), roundabouts, log);
+  const ext = extendBoundary(boundaryUtm, frame, partRings, groundWays.filter((w) => !/^(motorway|trunk)/.test(w.tags.highway)).map((w) => w.line), roundabouts, log);
   if (ext) boundaryUtm = ext.map((poly) => poly.map((ring) => smoothRing(ring.flat())));
 }
 // bridges (scripts/bridges.mjs): the streets and the ballast are not drawn on the ground under them
 log('Bridges');
 const bridges = buildBridges(osm.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && e.tags.bridge).map((e) => ({ tags: e.tags, line: wayLine(e) })), demAt, log);
-const groundAxes = streetAxes.flatMap((a) => cutAtBridges([a.line], bridges, ['road']).map((line) => ({ line, kind: a.kind })));
 const railTracks = mtmLines(roadLines, /^C_FERROCARRIL_VIA_AMPLA$/);
 const railGround = cutAtBridges(railTracks, bridges, ['rail']);
 const { grid: surfGrid, surface, surfaceAt, nearBlock } = buildGround(frame, {
@@ -523,7 +546,7 @@ fs.rmSync(path.join(OUT, 'ground.bin'), { force: true });
 fs.rmSync(path.join(OUT, 'ground.json'), { force: true });
 // streets of standard widths along the road axes, with their markings (replaces the measured carriageway)
 log('Streets');
-const streets = buildStreets(surfGrid, surface, nearBlock, groundAxes, osmRoads, log, { roundabouts, footWays: osmFoot });
+const streets = buildStreets(surfGrid, surface, nearBlock, groundWays, furniture, log);
 // paths through parks and fields: OSM foot and cycle ways and tracks, MTM unpaved tracks
 log('Paths');
 {
@@ -612,7 +635,7 @@ log('Kerbs');
     const A = b.pts[0], B = b.pts.at(-1);
     // what passes under it (streets and tracks on the ground): the deck must clear them, x = [x, y, t x 1000]
     const x = [];
-    for (const line of [...groundAxes.map((g) => g.line), ...railGround]) for (let i = 1; i < line.length; i++) for (let j = 1; j < b.pts.length; j++) {
+    for (const line of [...groundWays.map((g) => g.line), ...railGround]) for (let i = 1; i < line.length; i++) for (let j = 1; j < b.pts.length; j++) {
       const p = line[i - 1], q = line[i], u = b.pts[j - 1], v = b.pts[j];
       const r = [q[0] - p[0], q[1] - p[1]], w = [v[0] - u[0], v[1] - u[1]], den = r[0] * w[1] - r[1] * w[0];
       if (Math.abs(den) < 1e-9) continue;
@@ -625,6 +648,12 @@ log('Kerbs');
   });
   fs.writeFileSync(path.join(OUT, 'bridges.json'), JSON.stringify(out));
   log(`  bridges.json: ${out.filter((b) => b.ps.length).length} decks in the model`);
+}
+{
+  // signals.json: traffic light poles [x, y (dm from the origin), heading (centi-radians)]
+  const out = streets.poles.filter(([x, y]) => inMuni(x, y)).flatMap(([x, y, a]) => [dm(x - frame.E0), dm(y - frame.N0), Math.round(a * 100)]);
+  fs.writeFileSync(path.join(OUT, 'signals.json'), JSON.stringify(out));
+  log(`  signals.json: ${out.length / 3} traffic lights`);
 }
 // edge of the model: the boundary every 4 m, with the ground class just inside (for the top of the plinth)
 const edge = boundaryUtm.flatMap((poly) => poly.map((flat) => {

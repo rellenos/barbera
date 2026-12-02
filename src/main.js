@@ -1323,6 +1323,42 @@ async function loadBridges() {
   invalidate(true);
 }
 
+// ---------- traffic lights (OSM traffic signal nodes, see scripts/streets.mjs) ----------
+// signals.json: [x, y (dm), heading (centi-radians, the way the lights face)] per pole: a dark pole with a head
+// of three lights on top, on the pavement to the right of the traffic it controls. Shown near the camera.
+let signalGroup;
+async function loadSignals() {
+  const a = await fetch(DATA + 'signals.json').then((r) => (r.ok ? r.json() : [])).catch(() => []);
+  const n = a.length / 3;
+  if (!n) return;
+  const dark = new THREE.MeshLambertMaterial({ color: '#2e3136' });
+  const pole = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.07, 0.08, 3.4, 6).translate(0, 1.7, 0), dark, n);
+  const head = new THREE.InstancedMesh(new THREE.BoxGeometry(0.34, 0.95, 0.22).translate(0, 3.05, 0), dark, n);
+  const lights = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.09, 0.09, 0.04, 10).rotateX(Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#ffffff' }), n * 3);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1);
+  const cols = ['#d8392b', '#e0a32e', '#2fae5a'].map((c) => new THREE.Color(c));
+  const dim = [1, 0.35, 0.35]; // red on, the others dim
+  for (let i = 0; i < n; i++) {
+    const x = a[i * 3] / 10, y = a[i * 3 + 1] / 10, h = a[i * 3 + 2] / 100;
+    const fx = Math.cos(h), fy = Math.sin(h), rot = Math.atan2(fx, -fy); // local +z faces the traffic
+    const g = heightAt(x, -y);
+    q.setFromAxisAngle(up, rot);
+    m.compose(new THREE.Vector3(x, g, -y), q, one);
+    pole.setMatrixAt(i, m);
+    head.setMatrixAt(i, m);
+    for (let k = 0; k < 3; k++) {
+      const off = new THREE.Vector3(0, 3.35 - k * 0.3, 0.12).applyQuaternion(q);
+      m.compose(new THREE.Vector3(x + off.x, g + off.y, -y + off.z), q, one);
+      lights.setMatrixAt(i * 3 + k, m);
+      lights.setColorAt(i * 3 + k, cols[k].clone().multiplyScalar(dim[k]));
+    }
+  }
+  signalGroup = new THREE.Group();
+  for (const im of [pole, head, lights]) { im.castShadow = im !== lights; im.computeBoundingSphere(); signalGroup.add(im); }
+  scene.add(signalGroup);
+  invalidate(true);
+}
+
 // ---------- trees (LiDAR canopy + infrared orthophoto, see scripts/lidar.mjs) ----------
 // trees.bin: Float32 [x, y (m, E/N from the origin), ground z, height, crown radius] per tree
 function buildTrees() {
@@ -1869,6 +1905,7 @@ function loop(t) {
   if (treeGroup) treeGroup.children[1].visible = o.dist < TRUNKS_MAX_DIST; // trunks are invisible from far away
   if (kerbMesh) kerbMesh.visible = o.dist < KERB_MAX_DIST && state.ground === 'mapa';
   if (railMesh) railMesh.visible = o.dist < KERB_MAX_DIST && state.ground === 'mapa';
+  if (signalGroup) signalGroup.visible = o.dist < KERB_MAX_DIST;
   fitShadow(o.dist);
   if (lastT) adaptResolution(t); else lastT = t;
   if (tileLayer) tileLayer.update();
@@ -1897,6 +1934,7 @@ function loop(t) {
     loadKerbs().catch((e) => console.warn('kerbs', e));
     loadRails().catch((e) => console.warn('rails', e));
     loadBridges().catch((e) => console.warn('bridges', e));
+    loadSignals().catch((e) => console.warn('signals', e));
     setupUI();
     setupPicking();
     setupNav();
