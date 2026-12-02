@@ -6,6 +6,7 @@ import { MapControls } from 'three/examples/jsm/controls/MapControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { N8AOPass } from 'n8ao';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 
 const $ = (id) => document.getElementById(id);
 const DATA = import.meta.env.BASE_URL + 'data/';
@@ -1468,41 +1469,80 @@ const PLACE_CATS = {
   infra: ['#495057', '⚙️', 'Infraestructures'], industria: ['#5f3dc4', '🏭', 'Polígon industrial'], parc: ['#37b24d', '🌳', 'Parc'],
 };
 let placeGroup, stopGroup;
-const PIN_SIZE = 0.044, STOP_SIZE = 0.027, STOPS_MAX_DIST = 1500;
-function pinTexture(color, glyph, round = false) {
+const PIN_SIZE = 0.075, STOP_SIZE = 0.045, STOPS_MAX_DIST = 1500; // pin height, fraction of the screen height
+// A pin is a drop of tinted glass (a lathe: a ball on a cone, tip down), clear-coated and reflecting a soft room
+// environment, with the icon of its category floating inside. Pins keep the same size on screen at any distance
+// (scaled every frame, see scalePins).
+let pinEnv;
+function pinGeometry() {
+  const pts = [new THREE.Vector2(0, 0)], c = 1.6, r = 1, a0 = -Math.asin(r / c); // tangent from the tip
+  for (let k = 0; k <= 16; k++) {
+    const a = a0 + ((Math.PI / 2 - a0) * k) / 16;
+    pts.push(new THREE.Vector2(Math.cos(a) * r, c + Math.sin(a) * r));
+  }
+  pts.push(new THREE.Vector2(0, c + r));
+  return new THREE.LatheGeometry(pts, 28);
+}
+function glassMaterial(color) {
+  if (!pinEnv) {
+    const pm = new THREE.PMREMGenerator(renderer);
+    pinEnv = pm.fromScene(new RoomEnvironment(), 0.04).texture;
+    pm.dispose();
+  }
+  const col = new THREE.Color(color);
+  return new THREE.MeshPhysicalMaterial({
+    color: col, emissive: col.clone().multiplyScalar(0.4), roughness: 0.06, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.04,
+    envMap: pinEnv, envMapIntensity: 1.6, transparent: true, opacity: 0.78, depthWrite: false, side: THREE.FrontSide,
+  });
+}
+function iconTexture(glyph) {
   const c = document.createElement('canvas');
-  c.width = 128; c.height = round ? 128 : 160;
+  c.width = c.height = 128;
   const g = c.getContext('2d');
-  g.fillStyle = color; g.strokeStyle = '#ffffff'; g.lineWidth = 7;
-  g.beginPath();
-  if (round) g.arc(64, 64, 56, 0, Math.PI * 2);
-  else { g.arc(64, 60, 54, Math.PI * 0.78, Math.PI * 2.22); g.lineTo(64, 154); g.closePath(); }
-  g.shadowColor = 'rgba(0,0,0,.35)'; g.shadowBlur = 8;
-  g.fill(); g.shadowBlur = 0; g.stroke();
-  g.fillStyle = '#ffffff'; g.textAlign = 'center'; g.textBaseline = 'middle';
-  g.font = `${round ? 64 : 58}px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif`;
-  g.fillText(glyph, 64, round ? 68 : 64);
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = '84px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+  g.shadowColor = 'rgba(0,0,0,.45)'; g.shadowBlur = 6;
+  g.fillStyle = '#ffffff';
+  g.fillText(glyph, 64, 70);
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 4;
   return t;
+}
+const pins = []; // { obj (group of glass + icon), size (fraction of the screen height) }
+function makePin(material, iconMat, x, y, z, size, data) {
+  const pin = new THREE.Group();
+  pin.position.set(x, y, z);
+  const glass = new THREE.Mesh(PIN_GEO || (PIN_GEO = pinGeometry()), material);
+  glass.renderOrder = 3;
+  const icon = new THREE.Sprite(iconMat);
+  icon.position.set(0, 1.6, 0);
+  icon.scale.set(1.35, 1.35, 1);
+  icon.renderOrder = 4;
+  glass.userData = data; icon.userData = data;
+  pin.add(glass, icon);
+  pins.push({ obj: pin, size });
+  return pin;
+}
+let PIN_GEO;
+function scalePins() {
+  const k = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / 2.6; // pin height 2.6 units
+  for (const p of pins) {
+    if (!p.obj.parent || !p.obj.parent.visible) continue;
+    const d = camera.position.distanceTo(p.obj.position);
+    p.obj.scale.setScalar(Math.max(0.4, d * k * p.size));
+  }
 }
 async function loadPlaces() {
   const [places, stops] = await Promise.all(['places.json', 'stops.json'].map((f) => fetch(DATA + f).then((r) => (r.ok ? r.json() : [])).catch(() => [])));
-  const mats = {};
+  const mats = {}, icons = {};
   const stem = [], stemCol = [];
   placeGroup = new THREE.Group();
   for (const p of places) {
     const [color, glyph] = PLACE_CATS[p.c] || PLACE_CATS.infra;
-    mats[p.c] = mats[p.c] || new THREE.SpriteMaterial({ map: pinTexture(color, glyph), depthWrite: false, sizeAttenuation: false });
+    mats[p.c] = mats[p.c] || glassMaterial(color);
+    icons[p.c] = icons[p.c] || new THREE.SpriteMaterial({ map: iconTexture(glyph), depthWrite: false });
     const x = p.x / 10, z = -p.y / 10, g = heightAt(x, z), y = g + p.h / 10;
-    const s = new THREE.Sprite(mats[p.c]);
-    s.center.set(0.5, 0);
-    s.scale.set(PIN_SIZE, PIN_SIZE * 1.25, 1);
-    s.position.set(x, y, z);
-    s.renderOrder = 3;
-    s.userData.place = p;
-    placeGroup.add(s);
+    placeGroup.add(makePin(mats[p.c], icons[p.c], x, y, z, PIN_SIZE, { place: p }));
     const col = new THREE.Color(color);
     stem.push(x, g, z, x, y, z);
     stemCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
@@ -1515,17 +1555,11 @@ async function loadPlaces() {
   scene.add(placeGroup);
   // bus stops
   stopGroup = new THREE.Group();
-  const stopMat = new THREE.SpriteMaterial({ map: pinTexture('#d92d20', '🚌', true), depthWrite: false, sizeAttenuation: false });
+  const stopMat = glassMaterial('#d92d20'), stopIcon = new THREE.SpriteMaterial({ map: iconTexture('🚌'), depthWrite: false });
   const st = [];
   for (const p of stops) {
     const x = p.x / 10, z = -p.y / 10, g = heightAt(x, z), y = g + 3.2;
-    const s = new THREE.Sprite(stopMat);
-    s.center.set(0.5, 0);
-    s.scale.set(STOP_SIZE, STOP_SIZE, 1);
-    s.position.set(x, y, z);
-    s.renderOrder = 2;
-    s.userData.stop = p;
-    stopGroup.add(s);
+    stopGroup.add(makePin(stopMat, stopIcon, x, y, z, STOP_SIZE, { stop: p }));
     st.push(x, g, z, x, y, z);
   }
   const sg2 = new THREE.BufferGeometry();
@@ -1535,6 +1569,7 @@ async function loadPlaces() {
   scene.add(stopGroup);
   $('places-count').textContent = places.length;
   $('stops-count').textContent = stops.length;
+  scalePins();
   invalidate(true);
 }
 function setPlaces(on) { state.places = on; $('places').checked = on; if (placeGroup) placeGroup.visible = on; invalidate(true); }
@@ -1744,7 +1779,7 @@ function setupPicking() {
     ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
     ray.setFromCamera(ptr, camera);
     const pin = [placeGroup && placeGroup.visible ? placeGroup : null, stopGroup && stopGroup.visible ? stopGroup : null].filter(Boolean)
-      .flatMap((g) => ray.intersectObjects(g.children.filter((o) => o.isSprite), false)).sort((a, b) => a.distance - b.distance)[0];
+      .flatMap((g) => ray.intersectObjects(g.children.filter((o) => o.isGroup), true)).filter((h) => h.object.userData.place || h.object.userData.stop).sort((a, b) => a.distance - b.distance)[0];
     if (pin) { select(-1); return pin.object.userData.place ? showPlaceCard(pin.object.userData.place) : showStopCard(pin.object.userData.stop); }
     const hit = ray.intersectObject(buildingMesh)[0];
     const tube = transitGroup && transitGroup.visible ? ray.intersectObjects(transitGroup.children, false)[0] : null;
@@ -1953,9 +1988,12 @@ function setupTouch() {
     if (!mode) {
       // both fingers going the same way vertically, fingers side by side, little pinch: tilt
       acc += Math.abs(ady) + Math.abs(bdy) + Math.abs(now.d - prev.d) * 2 + Math.abs(now.cx - prev.cx);
-      if (acc < 12) return;
-      const sideBySide = Math.abs(Math.cos(now.ang)) > 0.7;
-      mode = sideBySide && ady * bdy > 0 && Math.abs(now.cy - prev.cy) > Math.abs(now.d - prev.d) * 1.5 + Math.abs(now.cx - prev.cx) ? 'tilt' : 'map';
+      if (acc < 10) return;
+      // tilt: both fingers going up or down together by similar amounts, mostly vertically, hardly pinching
+      const same = ady * bdy > 0 && Math.min(Math.abs(ady), Math.abs(bdy)) > 0.45 * Math.max(Math.abs(ady), Math.abs(bdy));
+      const vertical = Math.abs(now.cy - prev.cy) > 1.2 * Math.abs(now.cx - prev.cx);
+      const noPinch = Math.abs(now.d - prev.d) < 0.6 * Math.abs(now.cy - prev.cy);
+      mode = same && vertical && noPinch ? 'tilt' : 'map';
     }
     if (mode === 'tilt') {
       const o = orbitOf();
@@ -2110,6 +2148,7 @@ function loop(t) {
   if (controls.update()) dirty = true;
   if (constrainView()) dirty = true;
   if (!dirty) { lastT = 0; return; }
+  scalePins();
   dirty = false;
   const o = orbitOf();
   compassEl.style.transform = `rotate(${o.azim}rad)`;

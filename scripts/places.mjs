@@ -103,19 +103,33 @@ export function buildPlaces(src, toUtm, inMuni, top, log) {
   return out;
 }
 
-// bus stops of Xarxa inside the model: name and the lines that stop there (stops with the same name within 40 m,
-// one on each side of the street, are kept apart: each is a stop of its own)
+// bus stops of Xarxa inside the model, with the lines that stop there. The same stop often comes several times
+// (one per feed or per operator): stops within 30 m that share a line are one, with the lines of all of them
+// (each line once, by its number).
 export function buildStops(index, toUtm, inMuni, log) {
-  const out = [];
+  const raw = [];
   for (const s of index.stops) {
     const [x, y] = toUtm(s.x, s.y);
     if (!inMuni(x, y)) continue;
     const lines = [...new Set(s.r || [])].map((i) => index.routes[i]).filter((r) => r && r.m !== 'rail')
       .map((r) => [r.s, '#' + String(r.c || '888888').replace('#', ''), r.id]);
-    if (!lines.length) continue;
-    lines.sort((a, b) => String(a[0]).localeCompare(String(b[0]), 'ca', { numeric: true }));
-    out.push({ n: s.n, x, y, l: lines });
+    if (lines.length) raw.push({ n: s.n, x, y, l: lines, k: 1 });
   }
-  log(`  ${out.length} bus stops`);
+  const out = [];
+  for (const s of raw) {
+    const names = new Set(s.l.map((l) => l[0]));
+    const m = out.find((o) => Math.hypot(o.x - s.x, o.y - s.y) < 30 && o.l.some((l) => names.has(l[0])));
+    if (!m) { out.push({ ...s, l: [...s.l] }); continue; }
+    m.x = (m.x * m.k + s.x) / (m.k + 1); m.y = (m.y * m.k + s.y) / (m.k + 1); m.k++;
+    m.l.push(...s.l);
+    if (s.n.length < m.n.length) m.n = s.n;
+  }
+  for (const o of out) {
+    const seen = new Set();
+    o.l = o.l.filter((l) => (seen.has(l[0]) ? false : seen.add(l[0])));
+    o.l.sort((a, b) => String(a[0]).localeCompare(String(b[0]), 'ca', { numeric: true }));
+    delete o.k;
+  }
+  log(`  ${out.length} bus stops (from ${raw.length} in the feeds)`);
   return out;
 }

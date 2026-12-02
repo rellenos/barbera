@@ -5,10 +5,11 @@
 //   - every line is snapped to the street (OSM car ways) or track (MTM track axes) it runs along, so the lines
 //     sharing a street share one axis; there they are laid side by side across the street, in a fixed order
 //     (rail, then by network and number), 1.1 m apart; the offsets are smoothed along each line, so a tube slides
-//     over to its place at a junction instead of jumping
+//     over to its place at a junction instead of jumping; which side is which is chained along the lines, so the
+//     order of the tubes survives the turns (no twisting); a line that comes from two feeds is drawn once
 // Output: [{ id, n (short name), l (long name), c (colour), m (mode), p: [[x, y, x, y, ...] per piece] }] in UTM.
 
-const STEP = 2, SNAP = 14, SPACING = 1.1, SMOOTH = 5;
+const STEP = 2, SNAP = 14, SPACING = 1.1, SMOOTH_AXIS = 3, SMOOTH_OFFSET = 12;
 
 function resample(line) {
   const out = [];
@@ -46,37 +47,12 @@ export function buildTransit(lines, index, targets, toUtm, inMuni, log) {
   // routes with a stop in the municipality
   const served = new Set();
   for (const s of index.stops) if (inMuni(...toUtm(s.x, s.y))) for (const r of s.r || []) served.add(r);
-  // OSM ways run either way: give the ways that continue one another the same sense (through their shared
-  // ends, where they go on in a nearly straight line), so the slots across a street keep their side
-  const sign = new Map();
-  for (const kind of ['road', 'rail']) {
-    const T = targets[kind].filter((t) => t.line.length > 1), key = (p) => Math.round(p[0] * 10) + ',' + Math.round(p[1] * 10);
-    const ends = new Map();
-    const dir = (t, end) => { const l = t.line, a = end ? l.at(-2) : l[1], b = end ? l.at(-1) : l[0], L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1; return [(b[0] - a[0]) / L, (b[1] - a[1]) / L]; }; // pointing out of the way
-    T.forEach((t) => { for (const end of [0, 1]) { const k = key(end ? t.line.at(-1) : t.line[0]); (ends.get(k) || ends.set(k, []).get(k)).push([t, end]); } });
-    for (const t0 of T) {
-      if (sign.has(t0.id)) continue;
-      sign.set(t0.id, 1);
-      const queue = [t0];
-      while (queue.length) {
-        const t = queue.pop();
-        for (const end of [0, 1]) for (const [o, oe] of ends.get(key(end ? t.line.at(-1) : t.line[0])) || []) {
-          if (o === t || sign.has(o.id)) continue;
-          const d1 = dir(t, end), d2 = dir(o, oe), c = d1[0] * d2[0] + d1[1] * d2[1];
-          if (c > -0.7) continue; // not a straight continuation
-          // going on straight: the two ways agree when one ends where the other starts
-          sign.set(o.id, end !== oe ? sign.get(t.id) : -sign.get(t.id));
-          queue.push(o);
-        }
-      }
-    }
-  }
   // snapping: segments of the streets and tracks in 20 m buckets
   const B = 20, buckets = { road: new Map(), rail: new Map() };
   for (const kind of ['road', 'rail']) for (const t of targets[kind]) for (let i = 1; i < t.line.length; i++) {
     const a = t.line[i - 1], b = t.line[i], L = Math.hypot(b[0] - a[0], b[1] - a[1]);
     if (L < 0.01) continue;
-    const seg = { id: t.id, a, b, ux: (b[0] - a[0]) / L, uy: (b[1] - a[1]) / L, L, sg: sign.get(t.id) || 1 };
+    const seg = { id: t.id, a, b, ux: (b[0] - a[0]) / L, uy: (b[1] - a[1]) / L, L };
     const n = Math.ceil(L / B) + 1;
     for (let k = 0; k <= n; k++) {
       const x = a[0] + ((b[0] - a[0]) * k) / n, y = a[1] + ((b[1] - a[1]) * k) / n;
@@ -86,15 +62,18 @@ export function buildTransit(lines, index, targets, toUtm, inMuni, log) {
       }
     }
   }
-  const snap = (kind, p, ux, uy) => {
-    let best = null, bd = SNAP;
+  const snap = (kind, p, ux, uy, prev) => {
+    let best = null, bd = SNAP, keep = null, kd = SNAP + 3;
     for (const s of buckets[kind].get(Math.floor(p[0] / B) + ',' + Math.floor(p[1] / B)) || []) {
       if (Math.abs(s.ux * ux + s.uy * uy) < 0.6) continue;
       const t = Math.max(0, Math.min(s.L, (p[0] - s.a[0]) * s.ux + (p[1] - s.a[1]) * s.uy));
       const q = [s.a[0] + s.ux * t, s.a[1] + s.uy * t], d = Math.hypot(p[0] - q[0], p[1] - q[1]);
-      if (d < bd) { bd = d; best = { id: s.id, q, nx: -s.uy * s.sg, ny: s.ux * s.sg }; }
+      const hit = { id: s.id, q, nxr: -s.uy, nyr: s.ux };
+      if (d < bd) { bd = d; best = hit; }
+      if (prev && s.id === prev && d < kd) { kd = d; keep = hit; }
     }
-    return best;
+    // stay on the same street unless another one is clearly closer
+    return keep && (!best || kd < bd + 3) ? keep : best;
   };
 
   // the lines and their pieces inside the model, resampled and snapped
@@ -114,12 +93,67 @@ export function buildTransit(lines, index, targets, toUtm, inMuni, log) {
     }
     if (!pieces.length) return;
     const kind = rail ? 'rail' : 'road';
-    const snapped = pieces.map((pts) => pts.map((q, i) => {
-      const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)], L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-      return { raw: q, s: snap(kind, q, (b[0] - a[0]) / L, (b[1] - a[1]) / L) };
-    }));
+    const snapped = pieces.map((pts) => {
+      let prev = null;
+      return pts.map((q, i) => {
+        const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)], L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+        const dx = (b[0] - a[0]) / L, dy = (b[1] - a[1]) / L;
+        const sn = snap(kind, q, dx, dy, prev);
+        prev = sn ? sn.id : null;
+        return { raw: q, s: sn, dx, dy };
+      });
+    });
     items.push({ f, r, rail, snapped });
   });
+  // the same line from two feeds (e.g. GEN_ and SAB_ of the same bus): keep the one with more of it here
+  {
+    const best = new Map();
+    for (const it of items) {
+      const k = it.rail + '|' + it.r.s, n = it.snapped.reduce((a, pc) => a + pc.length, 0);
+      if (!best.has(k) || best.get(k).n < n) best.set(k, { it, n });
+    }
+    const keep = new Set([...best.values()].map((v) => v.it));
+    for (let i = items.length - 1; i >= 0; i--) if (!keep.has(items[i])) items.splice(i, 1);
+  }
+  // The sense of each street (which side is "left" for the slots) is chained along the lines themselves: where a
+  // line goes from one street to the next, the two are given senses that keep the line's side, so the order of
+  // the tubes survives the turn instead of flipping and twisting them. Constraints counted over all the lines,
+  // the strongest first (union-find with parity); a conflict loses.
+  {
+    const edges = new Map();
+    for (const it of items) for (const pc of it.snapped) for (let i = 1; i < pc.length; i++) {
+      const A = pc[i - 1], Bq = pc[i];
+      if (!A.s || !Bq.s || A.s.id === Bq.s.id) continue;
+      const sa = Math.sign(-A.dy * A.s.nxr + A.dx * A.s.nyr) || 1, sb = Math.sign(-Bq.dy * Bq.s.nxr + Bq.dx * Bq.s.nyr) || 1;
+      const key = A.s.id < Bq.s.id ? A.s.id + '|' + Bq.s.id : Bq.s.id + '|' + A.s.id;
+      const e = edges.get(key) || edges.set(key, { a: A.s.id, b: Bq.s.id, plus: 0, minus: 0 }).get(key);
+      // keep the side: sign[b] = sign[a] * sa * sb
+      const rel = sa * sb; // symmetric: the same whichever way round
+      if (rel > 0) e.plus++; else e.minus++;
+    }
+    const parent = new Map(), par = new Map();
+    const find = (x) => {
+      if (!parent.has(x)) { parent.set(x, x); par.set(x, 1); }
+      if (parent.get(x) === x) return x;
+      const r = find(parent.get(x));
+      par.set(x, par.get(x) * par.get(parent.get(x)));
+      parent.set(x, r);
+      return r;
+    };
+    const list = [...edges.values()].sort((x, y) => Math.max(y.plus, y.minus) - Math.max(x.plus, x.minus));
+    for (const e of list) {
+      const rel = e.plus >= e.minus ? 1 : -1;
+      const ra = find(e.a), rb = find(e.b);
+      if (ra === rb) continue;
+      parent.set(rb, ra);
+      par.set(rb, par.get(e.a) * par.get(e.b) * rel);
+    }
+    for (const it of items) for (const pc of it.snapped) for (const p of pc) if (p.s) {
+      find(p.s.id);
+      const sg = par.get(p.s.id);
+      p.s.nx = p.s.nxr * sg; p.s.ny = p.s.nyr * sg;
+    }
+  }
   // a fixed order for the slots: rail first, then network, then the line number
   const num = (s) => { const m = /\d+/.exec(s || ''); return m ? +m[0] : 9999; };
   items.sort((a, b) => (b.rail - a.rail) || String(a.r.g).localeCompare(String(b.r.g)) || num(a.r.s) - num(b.r.s) || String(a.r.s).localeCompare(String(b.r.s)));
@@ -137,21 +171,25 @@ export function buildTransit(lines, index, targets, toUtm, inMuni, log) {
   for (const it of items) {
     const pieces = it.snapped.map((pc) => {
       // position on the street axis plus the line's slot across it; smoothed along the line
-      const pos = pc.map(({ raw, s }) => {
-        if (!s) return raw;
+      const axis = [], offs = [];
+      for (const { raw, s } of pc) {
+        if (!s) { axis.push(raw); offs.push([0, 0]); continue; }
         const l = use.get(s.id);
         const k = l ? l.indexOf(it.rank) : -1;
-        if (k < 0) return s.q;
+        axis.push(s.q);
+        if (k < 0) { offs.push([0, 0]); continue; }
         if (l.length > 1) shared++;
         const off = (k - (l.length - 1) / 2) * SPACING;
-        return [s.q[0] + s.nx * off, s.q[1] + s.ny * off];
-      });
-      const sm = pos.map((_, i) => {
+        offs.push([s.nx * off, s.ny * off]);
+      }
+      const avg = (arr, w) => arr.map((_, i) => {
         let x = 0, y = 0, n = 0;
-        for (let j = Math.max(0, i - SMOOTH); j <= Math.min(pos.length - 1, i + SMOOTH); j++) { x += pos[j][0]; y += pos[j][1]; n++; }
+        for (let j = Math.max(0, i - w); j <= Math.min(arr.length - 1, i + w); j++) { x += arr[j][0]; y += arr[j][1]; n++; }
         return [x / n, y / n];
       });
-      return simplify(sm, 0.08);
+      // the street axis a little (snapping steps), the slot offset a lot (a tube slides over to its place)
+      const a = avg(axis, SMOOTH_AXIS), o = avg(offs, SMOOTH_OFFSET);
+      return simplify(a.map((p, i) => [p[0] + o[i][0], p[1] + o[i][1]]), 0.08);
     });
     out.push({ id: it.r.id, n: it.r.s, l: it.r.l, c: '#' + String(it.r.c || '888888').replace('#', ''), m: it.rail ? 'rail' : 'bus', g: it.r.g, p: pieces });
   }
