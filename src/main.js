@@ -1175,61 +1175,96 @@ async function loadRails() {
 let bridgeGroup, bridgeData = [];
 let bridgesReadyResolve;
 const bridgesReady = new Promise((r) => { bridgesReadyResolve = r; });
-// the deck: straight between the terrain at its ends; a road or foot bridge over a street or a track rises to
-// leave 5 m (4.5 m) free above it: short ramps at both ends and a flat top, not an arch. Railway decks stay
-// straight: a railway does not hump (there the road below is in a cutting the 20 m relief cannot show).
-const RAMP = 0.33; // fraction of the deck taken by each ramp
-const plateau = (t) => { const s = (x) => { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); }; return s(t / RAMP) * s((1 - t) / RAMP); };
-// Decks joined to one another (a viaduct and the ramps that leave it) form a complex with one top height: the
-// highest the streets and tracks under any of them need, or else the mean of their ground ends. Each deck runs
-// from the ground at a free end, by a ramp, to that top at a joint.
-function bridgeTops() {
-  const parent = new Map(), find = (a) => (parent.get(a) === a ? a : (parent.set(a, find(parent.get(a))), parent.get(a)));
-  const join = (a, b) => { parent.set(find(a), find(b)); };
+// The deck runs straight from abutment to abutment. A road or foot bridge over a cutting (a motorway, a railway
+// in a trench) starts back where the ground begins to drop: from each free end of the OSM bridge we go on along
+// the road while the ground still rises (up to 50 m) and put the abutment there, so the deck stays level with
+// the roads that reach it instead of climbing out of the cutting. Where it is low it sits on walls down to the
+// ground (an embankment); further out, on columns. Railway decks are not extended (the track runs on the
+// ground). Decks joined to one another (a viaduct and the ramps that leave it) share one top height.
+const MIN_CLEAR = 3.4; // at least this much free under the deck, else it rises a little in the middle
+const RAMP = 0.25;
+function deckPoints(b) { const pts = []; for (const p of b.ps) for (let i = 0; i < p.length; i += 3) pts.push([p[i] / 10, p[i + 1] / 10, p[i + 2] / 1000]); return pts; }
+function prepBridges() {
+  bridgeData.forEach((b) => {
+    // length of the whole deck (from the fractions of the pieces inside the model)
+    let L = 0;
+    for (const p of b.ps) {
+      const n = p.length / 3;
+      let pl = 0;
+      for (let i = 1; i < n; i++) pl += Math.hypot(p[i * 3] - p[i * 3 - 3], p[i * 3 + 1] - p[i * 3 - 2]) / 10;
+      const dt = (p[(n - 1) * 3 + 2] - p[2]) / 1000;
+      if (dt > 0.01) L = Math.max(L, pl / dt);
+    }
+    b.L = L || Math.hypot(b.e[2] - b.e[0], b.e[3] - b.e[1]) / 10;
+    b.eA = 0; b.eB = 0; b.extA = []; b.extB = [];
+    const pts = deckPoints(b);
+    const freeA = !b.j || b.j[0] < 0, freeB = !b.j || b.j[1] < 0;
+    const H = (x, y) => heightAt(x, -y);
+    // walk outwards from an end while the ground rises
+    const walk = (P, Q) => {
+      const dx = P[0] - Q[0], dy = P[1] - Q[1], l = Math.hypot(dx, dy) || 1, ux = dx / l, uy = dy / l;
+      const h0 = H(P[0], P[1]);
+      let best = h0, e = 0;
+      for (let d = 2; d <= 50; d += 2) {
+        const h = H(P[0] + ux * d, P[1] + uy * d);
+        if (h > best + 0.02) { best = h; e = d; } else if (h < best - 0.3) break;
+      }
+      if (best - h0 < 0.4) e = 0;
+      const ext = [];
+      for (let d = e; d > 0.5; d -= 2) ext.push([P[0] + ux * d, P[1] + uy * d, d]);
+      return { e, ext };
+    };
+    const n = pts.length;
+    if (b.k !== 'rail' && n > 1) {
+      if (freeA && pts[0][2] <= 0.01) { const r = walk(pts[0], pts[1]); b.eA = r.e; b.extA = r.ext; }
+      if (freeB && pts[n - 1][2] >= 0.99) { const r = walk(pts[n - 1], pts[n - 2]); b.eB = r.e; b.extB = r.ext.reverse(); }
+    }
+    b.Lx = b.eA + b.L + b.eB;
+    const A = b.extA[0] || [b.e[0] / 10, b.e[1] / 10], B = b.extB.at(-1) || [b.e[2] / 10, b.e[3] / 10];
+    b.hA = H(A[0], A[1]); b.hB = H(B[0], B[1]);
+    b.freeA = freeA; b.freeB = freeB;
+  });
+  // complexes of joined decks: one top, the highest of what they must clear and the mean of their ground ends
+  const parent = new Map(), find = (x) => (parent.get(x) === x ? x : (parent.set(x, find(parent.get(x))), parent.get(x)));
   bridgeData.forEach((b, i) => {
     parent.set('d' + i, 'd' + i);
-    for (const j of b.j || []) if (j >= 0) { if (!parent.has('j' + j)) parent.set('j' + j, 'j' + j); join('d' + i, 'j' + j); }
+    for (const j of b.j || []) if (j >= 0) { if (!parent.has('j' + j)) parent.set('j' + j, 'j' + j); parent.set(find('d' + i), find('j' + j)); }
   });
-  const top = new Map(), grounds = new Map();
+  const need = new Map(), grounds = new Map();
   bridgeData.forEach((b, i) => {
-    const root = find('d' + i), e = b.e, clear = b.k === 'foot' ? 4.5 + 0.6 : b.k === 'rail' ? -99 : 5.0 + 1.2;
-    const zA = heightAt(e[0] / 10, -e[1] / 10), zB = heightAt(e[2] / 10, -e[3] / 10);
-    b.zA0 = zA; b.zB0 = zB; b.root = root;
+    const root = find('d' + i), T = b.k === 'foot' ? 0.6 : 1.2;
+    b.root = root;
     const g = grounds.get(root) || [];
-    if (!b.j || b.j[0] < 0) g.push(zA);
-    if (!b.j || b.j[1] < 0) g.push(zB);
+    if (b.freeA) g.push(b.hA);
+    if (b.freeB) g.push(b.hB);
     grounds.set(root, g);
-    for (let k = 0; k < (b.x || []).length; k += 3) top.set(root, Math.max(top.get(root) ?? -Infinity, heightAt(b.x[k] / 10, -b.x[k + 1] / 10) + clear));
+    if (b.k !== 'rail') for (let k = 0; k < (b.x || []).length; k += 3) need.set(root, Math.max(need.get(root) ?? -Infinity, heightAt(b.x[k] / 10, -b.x[k + 1] / 10) + MIN_CLEAR + T));
   });
   bridgeData.forEach((b) => {
-    const g = grounds.get(b.root), mean = g.length ? g.reduce((a, c) => a + c, 0) / g.length : (b.zA0 + b.zB0) / 2;
-    b.top = Math.max(top.get(b.root) ?? -Infinity, mean);
-  });
-}
-function deckZ(i, t) {
-  const b = bridgeData[i];
-  if (b.zA === undefined) {
-    if (b.top === undefined) bridgeTops();
-    const freeA = !b.j || b.j[0] < 0, freeB = !b.j || b.j[1] < 0;
-    b.zA = freeA ? b.zA0 : b.top;
-    b.zB = freeB ? b.zB0 : b.top;
-    b.freeA = freeA; b.freeB = freeB;
+    const g = grounds.get(b.root), mean = g.length ? g.reduce((x, c) => x + c, 0) / g.length : (b.hA + b.hB) / 2;
+    b.top = Math.max(need.get(b.root) ?? -Infinity, mean);
+    b.zA = b.freeA ? b.hA : b.top;
+    b.zB = b.freeB ? b.hB : b.top;
+    // a small crest only if the straight deck would not clear what passes under it
     b.crest = 0;
-    if (b.k !== 'rail') {
-      // the crest over the straight line (only ramps at the free ends), to reach the top over what passes under
-      for (let k = 0; k < (b.x || []).length; k += 3) {
-        const tc = b.x[k + 2] / 1000, lin = b.zA + (b.zB - b.zA) * tc;
-        b.crest = Math.max(b.crest, (b.top - lin) / Math.max(0.35, rampShape(b, tc)));
-      }
-      if (!(freeA && freeB)) b.crest = Math.max(b.crest, 0);
-      b.crest = Math.min(b.crest, 8);
+    if (b.k !== 'rail') for (let k = 0; k < (b.x || []).length; k += 3) {
+      const u = (b.eA + (b.x[k + 2] / 1000) * b.L) / b.Lx, lin = b.zA + (b.zB - b.zA) * u;
+      const T = b.k === 'foot' ? 0.6 : 1.2, want = heightAt(b.x[k] / 10, -b.x[k + 1] / 10) + MIN_CLEAR + T;
+      b.crest = Math.max(b.crest, (want - lin) / Math.max(0.35, rampShape(b, u)));
     }
-  }
-  return b.zA + (b.zB - b.zA) * t + b.crest * rampShape(b, t);
+    b.crest = Math.min(b.crest, 6);
+  });
+  bridgeData.prepared = true;
 }
-function rampShape(b, t) {
+function rampShape(b, u) {
   const s = (x) => { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); };
-  return (b.j && b.j[0] >= 0 ? 1 : s(t / RAMP)) * (b.j && b.j[1] >= 0 ? 1 : s((1 - t) / RAMP));
+  return (b.freeA ? s(u / RAMP) : 1) * (b.freeB ? s((1 - u) / RAMP) : 1);
+}
+// height of the top of deck i at fraction t of the OSM bridge (t < 0 or > 1 on the extensions)
+function deckZ(i, t) {
+  if (!bridgeData.prepared) prepBridges();
+  const b = bridgeData[i], u = (b.eA + t * b.L) / b.Lx;
+  return b.zA + (b.zB - b.zA) * u + b.crest * rampShape(b, u);
 }
 async function loadBridges() {
   bridgeData = (await fetch(DATA + 'bridges.json').then((r) => (r.ok ? r.json() : [])).catch(() => [])) || [];
@@ -1252,7 +1287,12 @@ async function loadBridges() {
     const H = b.h, foot = b.k === 'foot', T = foot ? 0.6 : 1.2, PH = foot ? 1.1 : 0.9, PW = foot ? 0.12 : 0.3;
     const sink = (b.j || []).some((j) => j >= 0) ? Math.max(0, 0.06 - H * 0.005) : 0; // overlapping ramps: the narrower one a little lower
     const e = b.e, full = Math.hypot(e[2] - e[0], e[3] - e[1]) / 10;
-    for (const p of b.ps) {
+    if (!bridgeData.prepared) prepBridges();
+    for (const p0 of b.ps) {
+      // the extensions back to the abutments: [x, y, t x 1000] like the OSM points
+      const ext = (list) => list.flatMap(([x, y, d]) => [Math.round(x * 10), Math.round(y * 10), Math.round((-d / b.L) * 1000)]);
+      const extB = (list) => list.flatMap(([x, y, d]) => [Math.round(x * 10), Math.round(y * 10), Math.round((1 + d / b.L) * 1000)]);
+      const p = [...(p0[2] <= 10 ? ext(b.extA) : []), ...p0, ...(p0[p0.length - 1] >= 990 ? extB(b.extB) : [])];
       const n = p.length / 3;
       const { P, Nn } = trackFrame(p, n, (i) => deckZ(bi, p[i * 3 + 2] / 1000) - sink);
       const at = (i, o, h) => [P[i][0] + Nn[i][0] * o, P[i][1] + h, P[i][2] + Nn[i][1] * o];
@@ -1265,8 +1305,10 @@ async function loadBridges() {
       for (let i = 1; i < n; i++) {
         const a = i - 1, c = i, du = Math.hypot(P[c][0] - P[a][0], P[c][2] - P[a][2]);
         quad(tops[b.k], at(a, H - PW, 0), at(a, -H + PW, 0), at(c, -H + PW, 0), at(c, H - PW, 0));
-        quad(side, at(a, H, -T), at(a, H, PH), at(c, H, PH), at(c, H, -T));
-        quad(side, at(a, -H, PH), at(a, -H, -T), at(c, -H, -T), at(c, -H, PH));
+        // sides: a slab edge, or a wall down to the ground where the deck is less than 4.5 m up
+        const foot2 = (i2, o) => { const q = at(i2, o, 0), g = heightAt(q[0], q[2]); return q[1] - g < 4.5 ? g - 0.3 - q[1] + 0 : -T; };
+        quad(side, at(a, H, foot2(a, H)), at(a, H, PH), at(c, H, PH), at(c, H, foot2(c, H)));
+        quad(side, at(a, -H, PH), at(a, -H, foot2(a, -H)), at(c, -H, foot2(c, -H)), at(c, -H, PH));
         quad(under, at(a, -H, -T), at(a, H, -T), at(c, H, -T), at(c, -H, -T));
         for (const sg of [1, -1]) {
           const oi = (H - PW) * sg;
