@@ -15,6 +15,7 @@ Barberà del Vallès en 3D, construïda amb dades obertes. Eina no oficial.
 - **Relleu**: ICGC, model d'elevacions del terreny de 5 m (WCS).
 - **Planejament**: AMB, planejament urbanístic refós (qualificació i volumetria). Sense valor normatiu.
 - **Carrers, verd, aigua i tren**: © OpenStreetMap (Overpass).
+- **Línies de transport**: [Xarxa](https://xarxa.deiyx.cat) (`data/lines.geojson` i `data/index.json`, a partir del GTFS de l'ATM).
 - **Límit municipal**: ICGC, divisions administratives 1:5.000.
 
 ## Maqueta
@@ -32,6 +33,7 @@ Les descàrregues cobreixen el terme més 500 m (memòria cau a `data/raw`); l'e
 - Edificis **realistes** (per defecte: façanes clares i llises, teula als terrats inclinats, terrats plans de rajola, coberta metàl·lica a la indústria; colors inventats, fets al shader) o amb color per **ús**, **antiguitat**, **plantes** o **potencial** (plantes permeses pel planejament menys les construïdes).
 - Terra com a **mapa** (tessel·les pròpies), **foto** (ortofoto de l'ICGC) o amb la **qualificació urbanística** de l'AMB.
 - **Línia de temps**: els edificis apareixen segons l'any de construcció.
+- **Línies de transport**: de [Xarxa](https://xarxa.deiyx.cat) (GTFS de l'ATM i altres), les línies amb parada a Barberà i els trens que la travessen, com a tubs 3D del color de cada línia uns metres per sobre del carrer. Cada línia s'enganxa al carrer d'OSM (o a la via del MTM) per on passa, i les que comparteixen carrer es posen una al costat de l'altra, a 1,1 m, en un ordre fix; el desplaçament se suavitza al llarg de la línia perquè als encreuaments el tub llisqui fins al seu lloc. Es poden amagar des del panell, i tocant un tub s'obre la fitxa de la línia amb l'enllaç a Xarxa.
 - **Mòbil**: un dit mou el mapa; pessigar fa zoom cap al punt entre els dits, girar dos dits fa rotar i lliscar-los amunt o avall inclina la vista. El panell és un full inferior amb tres alçades (només el títol, mig, sencer): s'arrossega per l'agafador o el títol, i tocar l'agafador l'amaga o el mostra.
 - Clic en un edifici: fitxa amb dades del Cadastre, foto de façana i zona urbanística.
 

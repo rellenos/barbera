@@ -55,7 +55,7 @@ const ROAD_W = { hw1: 20, hw2: 13, hw3: 8.5, hw4: 5, hwp: 7 };
 
 // ---------- state ----------
 const state = {
-  mode: 'real', ground: 'mapa', year: 2026, playing: false, selected: -1, trees: true,
+  mode: 'real', ground: 'mapa', year: 2026, playing: false, selected: -1, trees: true, transit: true,
 };
 let meta, terrain, bdata, zones = [], osm = [], treeData = new Float32Array(0), treeGroup;
 let renderer, scene, camera, controls, sun, groundTex, groundCanvas, buildingMesh, buildingMat;
@@ -1401,6 +1401,61 @@ async function loadSignals() {
   invalidate(true);
 }
 
+// ---------- public transport lines (Xarxa, scripts/transit.mjs) ----------
+// xarxa.json: per line its id, short and long name, colour, mode and pieces [x, y, ...] (dm). Each line is a tube
+// in its colour floating a few metres over the street; lines sharing a street are already side by side.
+let transitGroup;
+const TRANSIT_UP = 4.5, TRANSIT_R = 0.42;
+async function loadTransit() {
+  const list = await fetch(DATA + 'xarxa.json').then((r) => (r.ok ? r.json() : [])).catch(() => []);
+  if (!list.length) { $('transit').closest('label').hidden = true; return; }
+  transitGroup = new THREE.Group();
+  for (const line of list) {
+    const col = new THREE.Color(line.c);
+    const mat = new THREE.MeshLambertMaterial({ color: col, emissive: col.clone().multiplyScalar(0.25) });
+    for (const p of line.p) {
+      const pts = [];
+      for (let i = 0; i < p.length; i += 2) { const x = p[i] / 10, z = -p[i + 1] / 10; pts.push(new THREE.Vector3(x, heightAt(x, z) + TRANSIT_UP + (line.m === 'rail' ? 1 : 0), z)); }
+      if (pts.length < 2) continue;
+      const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal');
+      const len = curve.getLength();
+      const mesh = new THREE.Mesh(new THREE.TubeGeometry(curve, Math.max(4, Math.round(len / 1.5)), TRANSIT_R, 8, false), mat);
+      mesh.castShadow = true;
+      mesh.userData.line = line;
+      transitGroup.add(mesh);
+      // round ends
+      for (const end of [pts[0], pts.at(-1)]) {
+        const cap = new THREE.Mesh(new THREE.SphereGeometry(TRANSIT_R, 10, 8), mat);
+        cap.position.copy(end);
+        cap.userData.line = line;
+        transitGroup.add(cap);
+      }
+    }
+  }
+  transitGroup.visible = state.transit;
+  scene.add(transitGroup);
+  $('transit-count').textContent = list.length;
+  invalidate(true);
+}
+function setTransit(on) {
+  state.transit = on;
+  $('transit').checked = on;
+  if (transitGroup) transitGroup.visible = on;
+  invalidate(true);
+}
+function showLineCard(line) {
+  const card = $('card');
+  const mode = line.m === 'rail' ? 'Tren' : 'Autobús';
+  card.innerHTML = `
+    <button class="close" aria-label="Tanca">×</button>
+    <h3><span class="line-badge" style="background:${line.c}">${line.n}</span></h3>
+    <p class="kind">${mode}</p>
+    <p>${line.l || ''}</p>
+    <a class="ext" href="https://xarxa.deiyx.cat/#linia=${encodeURIComponent(line.id)}" target="_blank" rel="noopener">Veure-la a Xarxa ↗</a>`;
+  card.hidden = false;
+  card.querySelector('.close').onclick = () => { card.hidden = true; };
+}
+
 // ---------- trees (LiDAR canopy + infrared orthophoto, see scripts/lidar.mjs) ----------
 // trees.bin: Float32 [x, y (m, E/N from the origin), ground z, height, crown radius] per tree
 function buildTrees() {
@@ -1581,6 +1636,8 @@ function setupPicking() {
     ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
     ray.setFromCamera(ptr, camera);
     const hit = ray.intersectObject(buildingMesh)[0];
+    const tube = transitGroup && transitGroup.visible ? ray.intersectObjects(transitGroup.children, false)[0] : null;
+    if (tube && (!hit || tube.distance < hit.distance)) { select(-1); return showLineCard(tube.object.userData.line); }
     if (!hit) return select(-1);
     const v = hit.face.a;
     let lo = 0, hi = partStart.length - 2;
@@ -1635,6 +1692,7 @@ function setupUI() {
   $('year').addEventListener('input', (e) => { stopPlay(); setYear(+e.target.value); });
   $('play').addEventListener('click', () => (state.playing ? stopPlay() : startPlay()));
   $('trees').addEventListener('change', (e) => setTrees(e.target.checked));
+  $('transit').addEventListener('change', (e) => setTransit(e.target.checked));
 }
 let playT0 = 0, playFrom = 0;
 const PLAY_FROM = 1900, PLAY_SECONDS = 14;
@@ -1977,6 +2035,7 @@ function loop(t) {
     loadRails().catch((e) => console.warn('rails', e));
     loadBridges().catch((e) => console.warn('bridges', e));
     loadSignals().catch((e) => console.warn('signals', e));
+    loadTransit().catch((e) => console.warn('transit', e));
     setupUI();
     setupPicking();
     setupNav();

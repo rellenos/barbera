@@ -18,6 +18,7 @@ import { extractKerbs } from './kerbs.mjs';
 import { buildStreets, findRoundabouts } from './streets.mjs';
 import { extendBoundary } from './boundary.mjs';
 import { buildBridges, bridgeAt, cutAtBridges } from './bridges.mjs';
+import { buildTransit } from './transit.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..');
 const RAW = path.join(ROOT, 'data/raw');
@@ -654,6 +655,36 @@ log('Kerbs');
   const out = streets.poles.filter(([x, y]) => inMuni(x, y)).flatMap(([x, y, a]) => [dm(x - frame.E0), dm(y - frame.N0), Math.round(a * 100)]);
   fs.writeFileSync(path.join(OUT, 'signals.json'), JSON.stringify(out));
   log(`  signals.json: ${out.length / 3} traffic lights`);
+}
+// ---------- public transport lines (Xarxa, https://xarxa.deiyx.cat) ----------
+log('Transport lines (Xarxa)');
+{
+  const XARXA = 'https://xarxa.deiyx.cat/data/';
+  const get = async (name) => {
+    const file = path.join(RAW, 'xarxa-' + name);
+    if (!REFRESH && fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
+    try {
+      const res = await fetch(XARXA + name, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(120000) });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const txt = await res.text();
+      fs.writeFileSync(file, txt);
+      return JSON.parse(txt);
+    } catch (e) {
+      log('   ' + name + ' failed:', e.message);
+      return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+    }
+  };
+  const lines = await get('lines.geojson'), index = await get('index.json');
+  let out = [];
+  if (lines && index) {
+    const transit = buildTransit(lines.features, index, {
+      road: carWays.map((w) => ({ id: 'w' + w.id, line: w.line })),
+      rail: railTracks.map((line, i) => ({ id: 't' + i, line })),
+    }, toUtm, inMuni, log);
+    out = transit.map((t) => ({ ...t, p: t.p.map((pc) => pc.flatMap(([x, y]) => [dm(x - frame.E0), dm(y - frame.N0)])) }));
+  }
+  fs.writeFileSync(path.join(OUT, 'xarxa.json'), JSON.stringify(out));
+  log(`  xarxa.json: ${out.length} lines`);
 }
 // edge of the model: the boundary every 4 m, with the ground class just inside (for the top of the plinth)
 const edge = boundaryUtm.flatMap((poly) => poly.map((flat) => {

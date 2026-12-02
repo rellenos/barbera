@@ -131,3 +131,6 @@ button { font: inherit; color: inherit; }
 
 /* five building modes: two rows */
 #mode { display: grid; grid-template-columns: repeat(3, 1fr); }
+
+/* public transport line card */
+.line-badge { display: inline-block; padding: 2px 9px; border-radius: 6px; color: #fff; font-size: 18px; text-shadow: 0 1px 1px rgba(0, 0, 0, .35); }
